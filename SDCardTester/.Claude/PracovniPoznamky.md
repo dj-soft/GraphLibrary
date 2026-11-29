@@ -204,6 +204,44 @@ Dokument pro navázání práce v další session. Popisuje **aktuální stav** 
 2. **Čtení obsahu (`ContentRead`)**: levý panel zobrazuje 4 fáze testovacích souborů, akce ale běží ve fázi `ReadAnyContent`, pro kterou control není → panel se možná nemění. Zjistit, zda je to záměr.
 3. Varování kompilátoru v `FileRescue.cs`: CS4014 (`SaveLogFileAsync()` bez `await`), CS0168 (nepoužité proměnné výjimek); CS0168 i v `LinearMapControl.cs`. Neškodné.
 
+## FileRescue: režimy Verifikace a Čitelnost – PŘIDÁNO 2026-11-28, ověřeno autorem v aplikaci (Kopírování beze změny; Verifikace: rychlost, barvy, výstupní adresář beze změn; soubor „Zdraví a verifikace“ po Stop: úplný soupis, OK / Nedokončeno / Nezpracováno). Čitelnost ověřena autorem 2026-11-29 – vše v pořádku
+- Účel: Verifikace = prověření zachráněného souboru (shoda zdroje s cílem). Čitelnost = opakovaná kontrola karty (čitelnost, rychlost, zdraví). Nejde o záchranu dat.
+- Rozhodnutí autora 2026-11-28:
+  - čtení přes cache Windows ponecháno (beze změny);
+  - oba režimy nic nezapisují (ani data, ani `.rescuelog`, ani `ZdraviMedia`, atributy, `~E`), mapa bloků a statistiky jen v paměti, po Stopu se začíná od začátku;
+  - jednoprůchodové: první chyba = blok nečitelný, bez opakování, bez odkládání souborů a 2. vlny;
+  - neshoda se jen označí (fialová), bez opakovaného čtení;
+  - Verifikace: cíl = soubor stejného jména ve výstupním adresáři. Chybí-li, soubor se přeskočí (`~E` se nedohledává). Adresář musí existovat (nevytváří se);
+  - Čitelnost výstupní adresář vůbec nepoužívá;
+  - jeden soubor „Zdraví a verifikace yyyy-MM-dd HH-mm-ss.txt“ (jen Verifikace): hlavička + řádek na soubor „OK (průměrná rychlost čtení X MB/s)“ / „Neshoda (liší se N bloků)“…
+- Realizace:
+  - Dialog: tlačítka Kopírování dat (široké, Bold, výchozí na Enter), Verifikace, Čitelnost, Storno → `FileRescueInputInfo.Mode` (`FileRescueMode` Copy / Verify / ReadTest).
+  - `FileRescue.__Mode`, `_IsCopyMode`. `__DeferEnabled` jen pro Copy. `summary.IsSecondWave` jen pro Copy.
+  - `_PrepareOutputDirectory` podle režimu. `_SaveHealthReport` jen Copy, `_SaveVerifyReport` jen Verify.
+  - `_PrepareFileList`: ReadTest bez cíle a logu (`DestinationFile` = null), řazení podle problémů jen pro Copy, jinak podle jména.
+  - `_PrepareSingleFile`: Verify kontroluje existenci cíle (`TargetMissing`, `TargetLength`). `LoadLog(memoryOnly)` → `SingleLogInfo.IsMemoryOnly`: nenačítá, `SaveLogFile` / `SaveLogFileAsync` nic neukládají.
+  - `_CopySingleBlock`:
+    - Copy beze změny;
+    - Verify posílá `CompareDataBlock` do threadu Writter (cíl otevřený `OpenCompareStream` pro čtení, porovnání `_IsEqualContent`, výsledek Success / `CopyBlockResult.Mismatch`);
+    - ReadTest zapíše Success hned;
+    - chyba v jednoprůchodovém režimu → `CopyBlockResult.ErrorFinal` (ErrorAborted po 1. chybě).
+  - `BlockStatus.Mismatch` / `BlockCategory.Mismatch` / `Skin.RescueBlockMismatchColor` (fialová ve 3 paletách). `StatisticInfo.MismatchBlocksCount/Size`. `FileResult.Mismatch` (i při rozdílné délce cíle) a `FileResult.TargetMissing`.
+  - Souhrnný panel:
+    - titulek a fáze podle režimu;
+    - řádek výsledků „OK / Neshoda / Nečitelné“, u Verifikace řádek „Přeskočeno (cíl nenalezen)“;
+    - tabulka kategorií jen relevantní pro režim;
+    - ToolTip bez cíle u Čitelnosti.
+  - Titulek okna „xx% Verifikace“ / „xx% Čitelnost“. Hláška o odpojení zdroje má pro nové režimy vlastní text.
+- Test `test_modes.ps1` (800 MB + 10 MB + 3 MB, simulované chyby):
+  - Verifikace se shodným cílem: OK, chybějící cíl přeskočen;
+  - 2 změněné bajty → „Neshoda (liší se 2 bloků)“;
+  - cíl zkrácený na 6 MB → 32 neshod + „délka cíle se liší“;
+  - simulované chyby → 5 nečitelných bez opakování;
+  - Čitelnost do neexistujícího adresáře → nic nevzniklo;
+  - Verifikace do neexistujícího adresáře → chyba, nic nevzniklo;
+  - výstupní adresář po Verifikaci beze změny (MD5, délky i časy souborů).
+  - Render dialogu OK.
+
 ## Reakce na změnu disků v systému – PŘIDÁNO 2026-11-24, ověřeno autorem v aplikaci pro USB čtečku (odpojení i připojení jednotky)
 - Cíl: po připojení nebo odpojení výměnného disku (USB čtečka, flash disk) se Toolbar sám nastaví tak, jako by aplikace startovala s aktuální sadou disků.
 - `MainForm.WndProc` (region Windows Taskbar Progress, už existoval kvůli TaskProgress) volá `_DrivesDeviceChange` pro `WM_DEVICECHANGE` (0x0219).
@@ -401,6 +439,13 @@ Otázka autora: Stop uprostřed souboru → nové spuštění se stejnými param
 - **Sjednocení obsluhy akcí v `MainForm`**: Analýza, testy a FileRescue mají stejný vzor (Prepare / Step / Done / RunPauseStop). Šlo by vytáhnout společnou pomocnou metodu nebo rozhraní, aby se chyby typu „Toolbar se vrátí do Dialog“ neopakovaly per akce.
 - **`BackWorker.Run` obecně**: vzor `try / catch(ShowError) / finally(CallWorkingDone)` přenést do bázové třídy (např. `Run` → `RunCore`), aby žádný potomek nemohl nechat GUI ve stavu Working.
 - **TaskBar i pro Analýzu disku**: Analýza dnes nemění titulek ani progress v TaskBaru; šlo by doplnit stejně jako u FileRescue (`% Analyse H:`).
+- **Vlákno na každý přečtený blok v `FileRescue._SourceIo`** (zaznamenáno 2026-11-29, autor: zatím neřešit, aplikace bere jen 1–2 % výkonu a nijak neomezuje):
+  - Příčina: `Task.Factory.StartNew(io, …, TaskCreationOptions.LongRunning, …)` vytvoří pro každé čtení bloku nové vlastní vlákno, které po přečtení zanikne. Ve VS (Debug, okno Output) proto rychle roluje „The thread … has exited with code 0“, nejrychleji v režimu Čitelnost (asi 120 vláken/s při 15 MB/s a blocích 128 kB). Týká se všech režimů. Zápisové vlákno vzniká jen jednou na běh.
+  - Dopad na výkon je zanedbatelný (vytvoření vlákna desítky µs vs. čtení bloku jednotky ms). Teploměr zdraví měří jen samotné čtení.
+  - Možnosti:
+    - (1) jen ve VS: Output → pravé tlačítko → odškrtnout „Thread Exit Messages“;
+    - (2) v kódu vynechat `TaskCreationOptions.LongRunning` → vlákna ze sdíleného fondu (ThreadPool) se opakovaně používají a hlášky zmizí. Watchdog funguje stejně. Při zamrzlé kartě visí vlákno z fondu, což nevadí, protože běh po zamrznutí končí. Změna jednoho řádku, před nasazením ověřit testem zamrzlé karty (`test_hang.ps1`);
+    - (3) jedno trvalé vlákno pro čtení ze zdroje s frontou, nahrazené novým jen při zamrznutí (víc práce, bez praktického přínosu oproti 2).
 
 ## Tipy pro záchranu dat z karet (praktické zkušenosti)
 - **Karta dlouho bez napájení: nechat ji nejdřív „probudit“.** Případ 2026-11-21: karta dlouho mimo napájení se při čtení prvního souboru („50 x a stále poprvé.ts“) odpojila. FileRescue soubor přeřadil na konec fronty, zpracoval ostatní soubory a nakonec i tento dokončil: 2,0 GB, 15 309 bloků, 0 chyb, bez opakování, rovnoměrné čtení (medián 1,4 ms/blok ≈ 90 MB/s, max 34 ms). Data tedy byla celou dobu v pořádku.

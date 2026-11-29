@@ -62,6 +62,8 @@ namespace DjSoft.Tools.SDCardTester
         public static Color RescueBlockOkSlowColor { get { return Instance._RescueBlockOkSlowColor; } set { Instance._RescueBlockOkSlowColor = value; } }
         /// <summary>FileRescue: blok přečtený napoprvé, barvení podle rychlosti: nejrychlejší odstín (světlý)</summary>
         public static Color RescueBlockOkFastColor { get { return Instance._RescueBlockOkFastColor; } set { Instance._RescueBlockOkFastColor = value; } }
+        /// <summary>FileRescue, Verifikace: blok přečtený, ale jeho obsah se liší od cílového souboru (fialová)</summary>
+        public static Color RescueBlockMismatchColor { get { return Instance._RescueBlockMismatchColor; } set { Instance._RescueBlockMismatchColor = value; } }
 
         /// <summary>
         /// Typ palety
@@ -128,6 +130,7 @@ namespace DjSoft.Tools.SDCardTester
         private Color _RescueBlockAbortedColor;
         private Color _RescueBlockOkSlowColor;
         private Color _RescueBlockOkFastColor;
+        private Color _RescueBlockMismatchColor;
 
         #endregion
         #region Přednastavené palety
@@ -178,6 +181,7 @@ namespace DjSoft.Tools.SDCardTester
                     _RescueBlockAbortedColor = Color.FromArgb(210, 50, 50);
                     _RescueBlockOkSlowColor = Color.FromArgb(25, 90, 35);
                     _RescueBlockOkFastColor = Color.FromArgb(120, 230, 125);
+                    _RescueBlockMismatchColor = Color.FromArgb(150, 70, 200);
                     _Palette = palette;
                     break;
                 case PaletteType.Pastel:
@@ -214,6 +218,7 @@ namespace DjSoft.Tools.SDCardTester
                     _RescueBlockAbortedColor = Color.FromArgb(240, 140, 140);
                     _RescueBlockOkSlowColor = Color.FromArgb(70, 135, 80);
                     _RescueBlockOkFastColor = Color.FromArgb(190, 242, 195);
+                    _RescueBlockMismatchColor = Color.FromArgb(200, 160, 235);
                     _Palette = palette;
                     break;
                 case PaletteType.Dark:
@@ -250,6 +255,7 @@ namespace DjSoft.Tools.SDCardTester
                     _RescueBlockAbortedColor = Color.FromArgb(200, 40, 40);
                     _RescueBlockOkSlowColor = Color.FromArgb(20, 75, 30);
                     _RescueBlockOkFastColor = Color.FromArgb(105, 215, 110);
+                    _RescueBlockMismatchColor = Color.FromArgb(140, 60, 190);
                     _Palette = palette;
                     break;
             }

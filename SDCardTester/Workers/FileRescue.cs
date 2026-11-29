@@ -96,7 +96,8 @@ namespace DjSoft.Tools.SDCardTester.Workers
             summary.SourceDeviceLost = __SourceDeviceLost;
             summary.SourceHung = __SourceHung;
             summary.SourceNotRespondingSeconds = (runTotalSeconds.HasValue ? null : _GetSourceNotRespondingSeconds());
-            summary.IsSecondWave = !__DeferEnabled && __RunStartTime.HasValue;
+            summary.Mode = __Mode;
+            summary.IsSecondWave = _IsCopyMode && !__DeferEnabled && __RunStartTime.HasValue;
             summary.ElapsedSeconds = (runTotalSeconds.HasValue ? runTotalSeconds.Value : (runStartTime.HasValue ? this.GetSeconds(runStartTime.Value) : 0m));
             summary.Health = __Health.GetResult(summary.SourceDeviceLost, summary.SourceNotRespondingSeconds.HasValue);
 
@@ -145,8 +146,11 @@ namespace DjSoft.Tools.SDCardTester.Workers
             if (!String.IsNullOrEmpty(file.ErrorMessage)) return FileResult.Failed;
             if (file.SourceFileStatus == FileStatus.NotExists) return FileResult.NotExists;
             if (file.IsDeferred) return FileResult.Deferred;
+            if (file.TargetMissing) return FileResult.TargetMissing;
             var statistic = file.FinalStatistic;
             if (statistic is null) return FileResult.Pending;
+            if (statistic.MismatchBlocksCount > 0) return FileResult.Mismatch;
+            if (file.IsTargetLengthDifferent && statistic.TotalBlocksSize >= statistic.FileSize && statistic.BadBlocksCount == 0) return FileResult.Mismatch;
             if (statistic.BadBlocksCount > 0) return FileResult.WithErrors;
             if (statistic.TotalBlocksSize < statistic.FileSize) return FileResult.Interrupted;
             return FileResult.Ok;
@@ -169,13 +173,19 @@ namespace DjSoft.Tools.SDCardTester.Workers
             /// <summary>Chyba při zpracování (výjimka)</summary>
             Failed,
             /// <summary>Odložen pro vysokou chybovost čtení v 1. vlně (nečitelný soubor), viz <see cref="DeferWindowBlocks"/></summary>
-            Deferred
+            Deferred,
+            /// <summary>Verifikace: obsah zdroje se liší od cílového souboru (alespoň jeden blok Neshoda)</summary>
+            Mismatch,
+            /// <summary>Verifikace: cílový soubor nenalezen, soubor přeskočen</summary>
+            TargetMissing
         }
         /// <summary>
         /// Snímek dat pro Summary blok, viz <see cref="GetSummary"/>
         /// </summary>
         public class SummaryInfo
         {
+            /// <summary>Režim práce: Kopírování / Verifikace / Čitelnost</summary>
+            public FileRescueMode Mode { get; set; }
             /// <summary>Akce je ukončena</summary>
             public bool IsFinished { get; set; }
             /// <summary>Čas práce celé akce v sekundách (bez pauz)</summary>
@@ -202,6 +212,10 @@ namespace DjSoft.Tools.SDCardTester.Workers
             public int FilesFailed { get; private set; }
             /// <summary>Počet nečitelných souborů = odložených pro vysokou chybovost čtení</summary>
             public int FilesDeferred { get; private set; }
+            /// <summary>Verifikace: počet souborů, jejichž obsah se liší od cíle</summary>
+            public int FilesMismatch { get; private set; }
+            /// <summary>Verifikace: počet souborů přeskočených pro nenalezený cílový soubor</summary>
+            public int FilesTargetMissing { get; private set; }
             /// <summary>
             /// Započítá výsledek jednoho souboru
             /// </summary>
@@ -216,6 +230,8 @@ namespace DjSoft.Tools.SDCardTester.Workers
                     case FileResult.NotExists: FilesNotExists++; break;
                     case FileResult.Failed: FilesFailed++; break;
                     case FileResult.Deferred: FilesDeferred++; break;
+                    case FileResult.Mismatch: FilesMismatch++; break;
+                    case FileResult.TargetMissing: FilesTargetMissing++; break;
                 }
             }
             /// <summary>Plné jméno aktuálního zdrojového souboru</summary>
@@ -260,14 +276,16 @@ namespace DjSoft.Tools.SDCardTester.Workers
             Interlocked.Exchange(ref __SourceIoStartTicks, 0L);
             __ConsecutiveReadErrors = 0;
             __NextDeviceCheckAt = ConsecutiveErrorsCheckCount;
-            __DeferEnabled = true;
+            __Mode = this.Target?.Mode ?? FileRescueMode.Copy;
+            __DeferEnabled = (__Mode == FileRescueMode.Copy);                  // Verifikace a Čitelnost jsou jednoprůchodové: bez odkládání souborů a bez 2. vlny
             __AbortedByUser = false;
             __Health.Reset();
             _PreventSystemSleep(true);
             _PrepareWrittingThread();
             try
             {
-                // Cílový adresář: pokud neexistuje, vytvoříme jej; nejde-li to, nemá smysl pokračovat (chyba by se opakovala u každého souboru):
+                // Cílový adresář: pokud neexistuje, vytvoříme jej; nejde-li to, nemá smysl pokračovat (chyba by se opakovala u každého souboru).
+                //  Verifikace adresář nevytváří (musí obsahovat ověřované soubory), Čitelnost jej nepoužívá:
                 if (!_PrepareOutputDirectory()) return;                       // finally: ukončí Writter, CallWorkingDone()
 
                 // Příprava seznamu musí být uvnitř try: výjimka mimo něj by ukončila Task bez CallWorkingDone() => GUI by zůstalo ve stavu Working.
@@ -287,7 +305,7 @@ namespace DjSoft.Tools.SDCardTester.Workers
 
                 // 2. vlna: odložené soubory, jen pokud je uživatel potvrdí (ne po Stop, ne po odpojení zdroje):
                 var deferredFiles = __Files.Where(f => f.IsDeferred).ToList();
-                if (deferredFiles.Count > 0 && !IsStoped && !__SourceDeviceLost && !__AbortedByUser && _AskForSecondWave(deferredFiles))
+                if (__Mode == FileRescueMode.Copy && deferredFiles.Count > 0 && !IsStoped && !__SourceDeviceLost && !__AbortedByUser && _AskForSecondWave(deferredFiles))
                 {
                     __DeferEnabled = false;                                    // Ve 2. vlně se soubor už neodkládá: plné zpracování včetně opakování chybných bloků
                     foreach (var file in deferredFiles)
@@ -306,7 +324,10 @@ namespace DjSoft.Tools.SDCardTester.Workers
             {
                 _PreventSystemSleep(false);                                        // Ve stejném vlákně jako zákaz (nastavení platí pro vlákno); před případnými dialogy níže
                 __RunTotalSeconds = this.GetSeconds(__RunStartTime ?? 0L);         // Zafixuje celkový čas: Stopwatch po skončení dál běží
-                _SaveHealthReport();
+                if (__Mode == FileRescueMode.Copy)
+                    _SaveHealthReport();
+                else if (__Mode == FileRescueMode.Verify)
+                    _SaveVerifyReport();
                 _WrittingThreadAddRequest(new WritterRequestInfo(WritterRequestType.EndThread));
                 CallWorkingDone();
                 if (__SourceDeviceLost)
@@ -374,6 +395,15 @@ namespace DjSoft.Tools.SDCardTester.Workers
         /// </summary>
         private bool __AbortedByUser;
         /// <summary>
+        /// Režim práce aktuálního běhu (převzat z <see cref="FileRescueInputInfo.Mode"/> na začátku <see cref="Run"/>)
+        /// </summary>
+        public FileRescueMode Mode { get { return __Mode; } }
+        private FileRescueMode __Mode;
+        /// <summary>
+        /// true = režim Kopírování (záchrana): zápis do cíle, .rescuelog, opakování chyb, odkládání souborů, atributy a ~E
+        /// </summary>
+        private bool _IsCopyMode { get { return (__Mode == FileRescueMode.Copy); } }
+        /// <summary>
         /// Zakáže (<paramref name="prevent"/> = true) nebo opět povolí automatický přechod Windows do spánku po dobu záchrany.
         /// Spánek uprostřed čtení zkresluje časy a může odpojit USB čtečku. Monitor se vypnout smí; ruční uspání (nebo zavření víka) to nezablokuje.
         /// Nastavení platí pro volající vlákno: musí se volat v threadu Work na začátku i na konci <see cref="Run"/>.
@@ -410,6 +440,82 @@ namespace DjSoft.Tools.SDCardTester.Workers
             catch { }
         }
         /// <summary>
+        /// Verifikace: po skončení běhu uloží do výstupního adresáře soubor "Zdraví a verifikace yyyy-MM-dd HH-mm-ss.txt":
+        /// hlavička (datum, zdroj, cíl, verdikt zdraví média, způsob ukončení) a pak jeden řádek na soubor = název a výsledek.
+        /// Chybu uložení ignoruje (výsledek je stále vidět v okně).
+        /// </summary>
+        private void _SaveVerifyReport()
+        {
+            try
+            {
+                var files = __Files;
+                if (files is null || files.Count == 0) return;
+                var outputPath = _GetOutputPath();
+                if (!System.IO.Directory.Exists(outputPath)) return;
+
+                var now = DateTime.Now;
+                var health = __Health.GetResult(__SourceDeviceLost, false);
+                string healthText = (health.HasData ? $"{health.GetVerdictText()} – {health.Reason}" : "Nehodnoceno (málo přečtených dat)");
+                string runEndText = (__SourceHung ? "Přerušeno: zdroj neodpovídá" :
+                                    (__SourceDeviceLost ? "Přerušeno: zdroj odpojen" :
+                                    (IsStoped ? "Zastaveno uživatelem (Stop)" :
+                                    (__AbortedByUser ? "Ukončeno po chybě souboru" : "Dokončeno"))));
+                string sourceText = String.Join("; ", (this.Target?.InputFileNames ?? "").Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).Select(l => l.Trim()).Where(l => l.Length > 0));
+
+                var text = new StringBuilder();
+                text.AppendLine("Zdraví a verifikace");
+                text.AppendLine($"Datum:          {now:yyyy-MM-dd HH:mm:ss}");
+                text.AppendLine($"Zdroj:          {sourceText}");
+                text.AppendLine($"Cíl:            {outputPath}");
+                text.AppendLine($"Zdraví média:   {healthText}");
+                text.AppendLine($"Ukončení:       {runEndText}");
+                text.AppendLine();
+
+                int nameWidth = files.Max(f => System.IO.Path.GetFileName(f.SourceFile).Length) + 2;
+                foreach (var file in files)
+                    text.AppendLine(System.IO.Path.GetFileName(file.SourceFile).PadRight(nameWidth) + _GetVerifyResultText(file));
+
+                var fileName = System.IO.Path.Combine(outputPath, $"Zdraví a verifikace {now:yyyy-MM-dd HH-mm-ss}.txt");
+                System.IO.File.WriteAllText(fileName, text.ToString(), Encoding.UTF8);
+            }
+            catch { }
+        }
+        /// <summary>
+        /// Verifikace: vrátí text výsledku jednoho souboru pro soubor "Zdraví a verifikace"
+        /// </summary>
+        /// <param name="file"></param>
+        /// <returns></returns>
+        private static string _GetVerifyResultText(SingleFileInfo file)
+        {
+            if (!String.IsNullOrEmpty(file.ErrorMessage))
+            {
+                var firstLine = file.ErrorMessage.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+                return $"Chyba: {firstLine}";
+            }
+            if (file.SourceFileStatus == FileStatus.NotExists) return "Zdrojový soubor nenalezen";
+            if (file.TargetMissing) return "Přeskočeno (cílový soubor nenalezen)";
+            var statistic = file.FinalStatistic;
+            if (statistic is null) return "Nezpracováno";
+
+            var parts = new List<string>();
+            if (statistic.TotalBlocksSize < statistic.FileSize)
+                parts.Add($"Nedokončeno (zpracováno {statistic.TotalBlocksPercent:N1} %)");
+            if (statistic.MismatchBlocksCount > 0)
+                parts.Add($"Neshoda (liší se {statistic.MismatchBlocksCount:N0} bloků)");
+            else if (file.IsTargetLengthDifferent)
+                parts.Add("Neshoda");
+            if (statistic.BadBlocksCount > 0)
+                parts.Add(parts.Count > 0 ? $"nečitelných {statistic.BadBlocksCount:N0} bloků" : $"Nečitelné ({statistic.BadBlocksCount:N0} bloků)");
+            if (file.IsTargetLengthDifferent)
+                parts.Add($"délka cíle se liší ({file.TargetLength.Value:N0} B, zdroj {file.SourceFileLength.Value:N0} B)");
+            if (parts.Count == 0)
+            {
+                var speed = statistic.ReadSpeed;
+                parts.Add(speed.HasValue ? $"OK (průměrná rychlost čtení {(speed.Value / 1048576m):N1} MB/s)" : "OK");
+            }
+            return String.Join(", ", parts);
+        }
+        /// <summary>
         /// Vrátí cílový adresář záchrany ze zadání; pokud není zadán, pak adresář "FildeRescue" na ploše
         /// </summary>
         /// <returns></returns>
@@ -427,7 +533,15 @@ namespace DjSoft.Tools.SDCardTester.Workers
         /// <returns></returns>
         private bool _PrepareOutputDirectory()
         {
+            if (__Mode == FileRescueMode.ReadTest) return true;                 // Čitelnost výstupní adresář nepoužívá
+
             var outputPath = _GetOutputPath();
+            if (__Mode == FileRescueMode.Verify)
+            {   // Verifikace porovnává se soubory ve výstupním adresáři: adresář nevytváříme
+                if (System.IO.Directory.Exists(outputPath)) return true;
+                App.ShowError($"Výstupní adresář pro verifikaci neexistuje:\r\n{outputPath}", "Chyba výstupního adresáře");
+                return false;
+            }
             try
             {
                 if (!System.IO.Directory.Exists(outputPath))
@@ -663,6 +777,21 @@ namespace DjSoft.Tools.SDCardTester.Workers
         {
             var sourceFile = __CurrentFile?.SourceFile ?? "";
             var root = System.IO.Path.GetPathRoot(sourceFile);
+            if (!_IsCopyMode)
+            {   // Verifikace a Čitelnost nic neukládají a nenavazují:
+                string actionText = (__Mode == FileRescueMode.Verify ? "Verifikace" : "Kontrola čitelnosti");
+                string actionAccusative = (__Mode == FileRescueMode.Verify ? "verifikaci" : "kontrolu čitelnosti");
+                string reasonText = (__SourceHung ? "přestalo odpovídat (operace s kartou zůstala viset ve Windows)" : "se odpojilo nebo přestalo odpovídat");
+                App.ShowWarning($"Zdrojové zařízení {reasonText}.\r\n" +
+                              $"Soubor: {sourceFile}\r\n\r\n" +
+                              $"{actionText} byla přerušena. Tento režim nic neukládá a po přerušení nenavazuje.\r\n\r\n" +
+                              "Jak pokračovat:\r\n" +
+                              "1. Vyjměte kartu, počkejte asi 10 sekund a znovu ji připojte.\r\n" +
+                              $"2. Ověřte, že karta dostala stejné písmeno disku ({root}).\r\n" +
+                              $"3. Spusťte {actionAccusative} znovu - začne od začátku.",
+                              (__SourceHung ? "Zdroj neodpovídá" : "Zdroj odpojen"));
+                return;
+            }
             if (__SourceHung)
                 App.ShowWarning("Zdrojové zařízení přestalo odpovídat: operace s kartou zůstala viset ve Windows a nevrátila ani data, ani chybu.\r\n" +
                               $"Soubor: {sourceFile}\r\n\r\n" +
@@ -882,7 +1011,14 @@ namespace DjSoft.Tools.SDCardTester.Workers
                 foreach (var includeLine in includeLines)
                     prepareSingleLine(includeLine, inputInfo, outputPath);
             }
-            __Files = _SortFilesByProblems(files);
+            // Kopírování: problémové soubory (podle hlaviček .rescuelog) na konec. Verifikace a Čitelnost s logem nepracují => jen podle jména:
+            if (_IsCopyMode)
+                __Files = _SortFilesByProblems(files);
+            else
+            {
+                files.Sort(SingleFileInfo.CompareByFullFileName);
+                __Files = files;
+            }
 
 
             // Vrátí Regex pro masku k vynechání (wildcards * a ?), bez ohledu na velikost písmen. Item2 = maska obsahuje adresář.
@@ -950,11 +1086,12 @@ namespace DjSoft.Tools.SDCardTester.Workers
 
                 var fileName = System.IO.Path.GetFileName(inputFile);                               // Bez adresáře                Anděl Páně.ts1
                 var fileLog = System.IO.Path.GetFileName(inputFile) + ".rescuelog";                  // Soubor obsahující log       Anděl Páně.ts1.rescuelog
+                bool isReadTest = (info.Mode == FileRescueMode.ReadTest);                           // Čitelnost nemá cíl ani log
                 var fileInfo = new SingleFileInfo()
                 {
                     SourceFile = inputFile,
-                    DestinationFile = System.IO.Path.Combine(outputPath, fileName),
-                    DestinationLog = System.IO.Path.Combine(outputPath, fileLog)
+                    DestinationFile = (isReadTest ? null : System.IO.Path.Combine(outputPath, fileName)),
+                    DestinationLog = (isReadTest ? null : System.IO.Path.Combine(outputPath, fileLog))
                 };
 
                 if (info.TestAddBadBlocks)
@@ -1069,7 +1206,22 @@ namespace DjSoft.Tools.SDCardTester.Workers
             }
             if (Stopping) return false;
 
-            __CurrentFile.LoadLog();
+            // Verifikace: cílový soubor téhož jména musí existovat, jinak soubor přeskočíme (soubory ~E se záměrně nedohledávají):
+            if (__Mode == FileRescueMode.Verify)
+            {
+                var targetInfo = new FileInfo(fileInfo.DestinationFile);
+                if (!targetInfo.Exists)
+                {
+                    fileInfo.TargetMissing = true;
+                    fileInfo.SourceFileStatus = FileStatus.Finished;
+                    this.CallWorkingStep();
+                    return false;
+                }
+                fileInfo.TargetLength = targetInfo.Length;
+            }
+
+            // Kopírování: log načtený ze souboru (navázání); Verifikace a Čitelnost: mapa bloků jen v paměti, bez načtení i bez ukládání:
+            __CurrentFile.LoadLog(!_IsCopyMode);
             __CurrentLog = __CurrentFile.CurrentLog;
             this.CallWorkingStep();
             if (Stopping) return false;
@@ -1100,7 +1252,11 @@ namespace DjSoft.Tools.SDCardTester.Workers
                 var sourceFile = this.__CurrentFile.SourceFile;
                 __Health.StartFile(sourceFile);
                 sourceStream = _SourceIo(() => System.IO.File.Open(sourceFile, FileMode.Open, FileAccess.Read, FileShare.Read), true);
-                _WrittingThreadAddRequest(new WritterRequestInfo(WritterRequestType.OpenWritterStream, this.__CurrentFile.DestinationFile));
+                // Kopírování: cíl otevřený pro zápis; Verifikace: cíl otevřený pro čtení a porovnání; Čitelnost: thread Writter nepoužívá:
+                if (__Mode == FileRescueMode.Copy)
+                    _WrittingThreadAddRequest(new WritterRequestInfo(WritterRequestType.OpenWritterStream, this.__CurrentFile.DestinationFile));
+                else if (__Mode == FileRescueMode.Verify)
+                    _WrittingThreadAddRequest(new WritterRequestInfo(WritterRequestType.OpenCompareStream, this.__CurrentFile.DestinationFile));
              
                 while (currentBlock != null)
                 {
@@ -1130,7 +1286,12 @@ namespace DjSoft.Tools.SDCardTester.Workers
                     _CloseSourceStream(sourceStream);
                     sourceStream = null;
                 }
-                _WrittingThreadAddRequest(new WritterRequestInfo(WritterRequestType.CloseWritterStream));    // Pokud ve WriteStreamu došlo k chybě, pak tady se WriteThread vyčistí a připraví na nový request OpenStream
+                if (__Mode != FileRescueMode.ReadTest)
+                {
+                    _WrittingThreadAddRequest(new WritterRequestInfo(WritterRequestType.CloseWritterStream));    // Pokud ve WriteStreamu došlo k chybě, pak tady se WriteThread vyčistí a připraví na nový request OpenStream
+                    if (__Mode == FileRescueMode.Verify)
+                        _WrittingThreadWaitIdle();                             // Výsledek porovnání posledního bloku musí být v mapě dřív, než se uloží konečná statistika souboru
+                }
                 this.__CurrentLog.TotalTime = this.GetSeconds(this.__CurrentLog.StartTime);
                 // Počítadla problémů souboru (hlavička logu): problémový soubor se při dalším spuštění zpracuje až po ostatních souborech.
                 //  Problém = soubor nedokončen a v tomto běhu se odpojil zdroj, nebo došlo k chybám čtení (typicky uživatel dá Stop u beznadějného souboru).
@@ -1141,7 +1302,7 @@ namespace DjSoft.Tools.SDCardTester.Workers
                 this.__CurrentLog.SaveLogFile(true);
                 // Datum, atributy a přejmenování na ~E jen u úplně zpracovaného souboru: u přerušeného by navázání zapisovalo do nového souboru
                 //  s původním jménem (data by zůstala v ~E), a atribut ReadOnly by navázání znemožnil.
-                if (isComplete)
+                if (isComplete && _IsCopyMode)
                     _CopySingleAttributes();
                 if (__CurrentFileDefer && !isComplete)
                     __CurrentFile.IsDeferred = true;
@@ -1196,9 +1357,23 @@ namespace DjSoft.Tools.SDCardTester.Workers
                 __NextDeviceCheckAt = ConsecutiveErrorsCheckCount;
                 _DeferWindowAdd(false);
 
-                // Výsledek Success vepíše do bloku až thread Writter po úspěšném zápisu:
-                currentBlock.Content = buffer;
-                _WrittingThreadAddRequest(new WritterRequestInfo(WritterRequestType.WriteDataBlock, currentBlock, CopyBlockResult.Success));
+                switch (__Mode)
+                {
+                    case FileRescueMode.Copy:
+                        // Výsledek Success vepíše do bloku až thread Writter po úspěšném zápisu:
+                        currentBlock.Content = buffer;
+                        _WrittingThreadAddRequest(new WritterRequestInfo(WritterRequestType.WriteDataBlock, currentBlock, CopyBlockResult.Success));
+                        break;
+                    case FileRescueMode.Verify:
+                        // Výsledek (Success = shoda / Mismatch = neshoda) vepíše do bloku až thread Writter po porovnání s cílem:
+                        currentBlock.Content = buffer;
+                        _WrittingThreadAddRequest(new WritterRequestInfo(WritterRequestType.CompareDataBlock, currentBlock, CopyBlockResult.Success));
+                        break;
+                    default:
+                        // Čitelnost: blok je přečten, víc se s ním nedělá:
+                        currentBlock.StoreBlockResultRead(CopyBlockResult.Success);
+                        break;
+                }
             }
             catch (Exception ex)
             {
@@ -1218,11 +1393,19 @@ namespace DjSoft.Tools.SDCardTester.Workers
                 currentBlock.StoreReadTime(errorSeconds, true);
                 // Teploměr zdraví: doba jen pokud čtení skutečně začalo (simulovaná chyba nastává před měřením => timeBegin = 0):
                 __Health.AddBlockRead(currentBlock.BlockStart, 0, (timeBegin > 0L ? (double?)(double)errorSeconds : null), true, hadPreviousErrors);
-                Array.Clear(buffer, 0, buffer.Length);
-                currentBlock.Content = buffer;
-                currentBlock.ContentLength = currentBlock.Content.Length;
-                // Výsledek Error (včetně navýšení ErrorsCount) vepíše do bloku až thread Writter po úspěšném zápisu prázdného bloku:
-                _WrittingThreadAddRequest(new WritterRequestInfo(WritterRequestType.WriteVoidBlock, currentBlock, CopyBlockResult.Error));
+                if (_IsCopyMode)
+                {
+                    Array.Clear(buffer, 0, buffer.Length);
+                    currentBlock.Content = buffer;
+                    currentBlock.ContentLength = currentBlock.Content.Length;
+                    // Výsledek Error (včetně navýšení ErrorsCount) vepíše do bloku až thread Writter po úspěšném zápisu prázdného bloku:
+                    _WrittingThreadAddRequest(new WritterRequestInfo(WritterRequestType.WriteVoidBlock, currentBlock, CopyBlockResult.Error));
+                }
+                else
+                {   // Verifikace a Čitelnost jsou jednoprůchodové: první chyba = blok nečitelný, bez dalšího pokusu (nic se nezapisuje ani neporovnává):
+                    currentBlock.Content = null;
+                    currentBlock.StoreBlockResultRead(CopyBlockResult.ErrorFinal);
+                }
 
                 // Série chyb po sobě: karta před odpojením typicky hlásí řadu chyb, a Windows ji odpojí až za chvíli.
                 //  Počkáme, zda zdroj nezmizí; pokud ano, další bloky už nebudeme označovat jako chybné:
@@ -1324,7 +1507,15 @@ namespace DjSoft.Tools.SDCardTester.Workers
             None,
             Empty,
             Success,
-            Error
+            Error,
+            /// <summary>
+            /// Chyba čtení v jednoprůchodovém režimu (Verifikace, Čitelnost): blok je rovnou nečitelný (<see cref="SingleBlockInfo.BlockStatus.ErrorAborted"/>), bez dalšího pokusu
+            /// </summary>
+            ErrorFinal,
+            /// <summary>
+            /// Verifikace: blok přečten, ale jeho obsah se liší od cílového souboru (<see cref="SingleBlockInfo.BlockStatus.Mismatch"/>)
+            /// </summary>
+            Mismatch
         }
 
         /*
@@ -1490,9 +1681,17 @@ namespace DjSoft.Tools.SDCardTester.Workers
             /// </summary>
             WriteVoidBlock,
             /// <summary>
-            /// Zavři stream pro zápis do výstupního souboru
+            /// Zavři stream pro zápis do výstupního souboru (i stream otevřený pro porovnání <see cref="OpenCompareStream"/>)
             /// </summary>
             CloseWritterStream,
+            /// <summary>
+            /// Verifikace: otevři cílový soubor pro čtení (porovnání)
+            /// </summary>
+            OpenCompareStream,
+            /// <summary>
+            /// Verifikace: porovnej blok s reálnými daty (dodanými v requestu) s odpovídajícím úsekem cílového souboru
+            /// </summary>
+            CompareDataBlock,
             /// <summary>
             /// Ukonči svůj thread
             /// </summary>
@@ -1586,6 +1785,12 @@ namespace DjSoft.Tools.SDCardTester.Workers
                     case WritterRequestType.CloseWritterStream:
                         doCloseStream(request);
                         break;
+                    case WritterRequestType.OpenCompareStream:
+                        doOpenCompareStream(request);
+                        break;
+                    case WritterRequestType.CompareDataBlock:
+                        doCompareBlock(request);
+                        break;
                     case WritterRequestType.EndThread:
                         __WritterIsEndingThread = true;
                         break;
@@ -1658,6 +1863,59 @@ namespace DjSoft.Tools.SDCardTester.Workers
                     writeBlock.Content = null;
                 }
             }
+            // Verifikace: otevře cílový soubor pro čtení skrze __WrittingStream
+            void doOpenCompareStream(WritterRequestInfo openRequest)
+            {
+                __WrittingStreamAbort = false;
+                try
+                {
+                    __WrittingStream = System.IO.File.Open(openRequest.WriteFileName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    __WrittingStreamUnflushedBytes = 0;
+                }
+                catch (Exception)
+                {
+                    __WrittingStreamAbort = true;
+                    __WrittingStream = null;
+                }
+            }
+            // Verifikace: porovná obsah bloku s cílovým souborem a vepíše do bloku výsledek Success (shoda) nebo Mismatch (neshoda).
+            //  Cíl kratší než zdroj (chybí data) i chyba čtení cíle = neshoda.
+            void doCompareBlock(WritterRequestInfo compareRequest)
+            {
+                var compareBlock = compareRequest.WriteBlock;
+                try
+                {
+                    if (__WrittingStreamAbort || __WrittingStream is null) return;
+
+                    long timeBegin = this.CurrentTime;
+                    int length = compareBlock.ContentLength;
+                    bool isEqual = false;
+                    try
+                    {
+                        if (__CompareBuffer is null || __CompareBuffer.Length < length)
+                            __CompareBuffer = new byte[length];
+                        __WrittingStream.Seek(compareBlock.BlockStart, SeekOrigin.Begin);
+                        int targetLength = 0;
+                        while (targetLength < length)
+                        {   // FileStream.Read může vrátit méně, než bylo požadováno, i když data existují; 0 = konec cílového souboru
+                            int count = __WrittingStream.Read(__CompareBuffer, targetLength, length - targetLength);
+                            if (count <= 0) break;
+                            targetLength += count;
+                        }
+                        isEqual = (targetLength == length && _IsEqualContent(compareBlock.Content, __CompareBuffer, length));
+                    }
+                    catch (Exception)
+                    {
+                        isEqual = false;
+                    }
+                    compareBlock.StoreWriteTime(this.GetSeconds(timeBegin), false);
+                    compareBlock.StoreBlockResultRead(isEqual ? compareRequest.ResultAfterWrite : CopyBlockResult.Mismatch);
+                }
+                finally
+                {
+                    compareBlock.Content = null;
+                }
+            }
             // Ukončí zápis do __WrittingStream
             void doCloseStream(WritterRequestInfo closeRequest)
             {
@@ -1679,6 +1937,26 @@ namespace DjSoft.Tools.SDCardTester.Workers
                     __WrittingStreamAbort = false;
             }
         }
+        /// <summary>
+        /// Vrátí true, pokud prvních <paramref name="length"/> bajtů v obou polích je shodných
+        /// </summary>
+        /// <param name="a"></param>
+        /// <param name="b"></param>
+        /// <param name="length"></param>
+        /// <returns></returns>
+        private static bool _IsEqualContent(byte[] a, byte[] b, int length)
+        {
+            if (a is null || b is null || a.Length < length || b.Length < length) return false;
+            for (int i = 0; i < length; i++)
+            {
+                if (a[i] != b[i]) return false;
+            }
+            return true;
+        }
+        /// <summary>
+        /// Verifikace: buffer pro čtení bloku cílového souboru v threadu Writter (opakovaně použitý)
+        /// </summary>
+        private byte[] __CompareBuffer;
         /// <summary>
         /// Instance threadu Writter
         /// </summary>
@@ -1829,11 +2107,24 @@ namespace DjSoft.Tools.SDCardTester.Workers
             /// <summary>
             /// Zajistí vytvoření a načtení obsahu logu o souboru
             /// </summary>
-            public void LoadLog()
+            /// <param name="memoryOnly">true = log jen v paměti (Verifikace, Čitelnost): nenačítá se ze souboru a neukládá se</param>
+            public void LoadLog(bool memoryOnly = false)
             {
-                CurrentLog = new SingleLogInfo(this);
+                CurrentLog = new SingleLogInfo(this, memoryOnly);
                 SourceFileStatus = CurrentLog.DestinationLogExists ? FileStatus.LogLoaded : FileStatus.LogPrepared;
             }
+            /// <summary>
+            /// Verifikace: cílový soubor nebyl nalezen, soubor se přeskočí
+            /// </summary>
+            public bool TargetMissing { get; set; }
+            /// <summary>
+            /// Verifikace: délka cílového souboru zjištěná před porovnáním; null = nezjišťována
+            /// </summary>
+            public long? TargetLength { get; set; }
+            /// <summary>
+            /// Verifikace: délka cílového souboru se liší od zdroje (cíl kratší se navíc projeví bloky Neshoda, cíl delší jen zde)
+            /// </summary>
+            public bool IsTargetLengthDifferent { get { return (TargetLength.HasValue && SourceFileLength.HasValue && TargetLength.Value != SourceFileLength.Value); } }
             /// <summary>
             /// Komparátor pro řazení podle názvu zdrojového souboru, ignoruje velikost písmen.
             /// </summary>
@@ -1923,7 +2214,7 @@ namespace DjSoft.Tools.SDCardTester.Workers
             /// <summary>
             /// Obsahuje true, pokud <see cref="Status"/> říká, že blok je nějakým způsobem dokončen (OK, OK po chybě, Chyba a Abort)
             /// </summary>
-            public bool IsDone { get { var st = this.Status; return (st == SingleBlockInfo.BlockStatus.OK || st == SingleBlockInfo.BlockStatus.OKAfterErrors || st == SingleBlockInfo.BlockStatus.ErrorAborted); } }
+            public bool IsDone { get { var st = this.Status; return (st == SingleBlockInfo.BlockStatus.OK || st == SingleBlockInfo.BlockStatus.OKAfterErrors || st == SingleBlockInfo.BlockStatus.ErrorAborted || st == SingleBlockInfo.BlockStatus.Mismatch); } }
             /// <summary>
             /// Obsahuje true, pokud blok nemá platná data: <see cref="BlockStatus.WithError"/> nebo <see cref="BlockStatus.ErrorAborted"/>.
             /// Blok <see cref="BlockStatus.OKAfterErrors"/> se nakonec podařilo přečíst, takže chybový není.
@@ -1947,9 +2238,17 @@ namespace DjSoft.Tools.SDCardTester.Workers
                         this.Status = (this.ErrorsCount == 0 ? SingleBlockInfo.BlockStatus.OK : SingleBlockInfo.BlockStatus.OKAfterErrors);
                         break;
                     case CopyBlockResult.Error:
-                        // Skončili jsme s chybou: 
+                        // Skončili jsme s chybou:
                         this.ErrorsCount++;
                         this.Status = (this.ErrorsCount < SingleLogInfo.MaxErrorsCount ? SingleBlockInfo.BlockStatus.WithError : SingleBlockInfo.BlockStatus.ErrorAborted);
+                        break;
+                    case CopyBlockResult.ErrorFinal:
+                        // Jednoprůchodový režim: první chyba = nečitelný blok
+                        this.ErrorsCount++;
+                        this.Status = SingleBlockInfo.BlockStatus.ErrorAborted;
+                        break;
+                    case CopyBlockResult.Mismatch:
+                        this.Status = SingleBlockInfo.BlockStatus.Mismatch;
                         break;
                 }
             }
@@ -1983,6 +2282,10 @@ namespace DjSoft.Tools.SDCardTester.Workers
                 /// Počitadlo <see cref="SingleBlockInfo.ErrorsCount"/> obsahuje počet pokusů. které skončily chybou. Po posledním z nich byl blok trvale abortován.
                 /// </summary>
                 ErrorAborted,
+                /// <summary>
+                /// Verifikace: blok byl přečten, ale jeho obsah se liší od cílového souboru. Jen v paměti, do .rescuelog se nikdy neukládá.
+                /// </summary>
+                Mismatch,
             }
             #endregion
             #region Časomíra
@@ -2055,6 +2358,7 @@ namespace DjSoft.Tools.SDCardTester.Workers
                     case BlockStatus.OKAfterErrors: return BlockCategory.OkAfterErrors;
                     case BlockStatus.WithError: return (errorsCount <= 1 ? BlockCategory.Error1 : BlockCategory.Error2);
                     case BlockStatus.ErrorAborted: return BlockCategory.Aborted;
+                    case BlockStatus.Mismatch: return BlockCategory.Mismatch;
                     default: return BlockCategory.Reading;
                 }
             }
@@ -2082,6 +2386,7 @@ namespace DjSoft.Tools.SDCardTester.Workers
                     case BlockCategory.Error1: return Skin.RescueBlockError1Color;
                     case BlockCategory.Error2: return Skin.RescueBlockError2Color;
                     case BlockCategory.Aborted: return Skin.RescueBlockAbortedColor;
+                    case BlockCategory.Mismatch: return Skin.RescueBlockMismatchColor;
                     default: return Skin.RescueBlockReadingColor;
                 }
             }
@@ -2099,6 +2404,7 @@ namespace DjSoft.Tools.SDCardTester.Workers
                     case BlockCategory.Error1: return "Chyba (1×)";
                     case BlockCategory.Error2: return "Chyba (2× a více)";
                     case BlockCategory.Aborted: return "Nečitelné, vzdáno";
+                    case BlockCategory.Mismatch: return "Neshoda s cílem";
                     default: return "Čte se";
                 }
             }
@@ -2118,7 +2424,9 @@ namespace DjSoft.Tools.SDCardTester.Workers
                 /// <summary>2 a více chyb, čeká na další pokus</summary>
                 Error2,
                 /// <summary>Vzdáno po maximálním počtu chyb</summary>
-                Aborted
+                Aborted,
+                /// <summary>Verifikace: obsah se liší od cílového souboru</summary>
+                Mismatch
             }
             /// <summary>
             /// Vrátí text do ToolTipu: pozice, délka, stav, počet chyb a rychlost čtení v okolí bloku
@@ -2131,7 +2439,10 @@ namespace DjSoft.Tools.SDCardTester.Workers
                 text.AppendLine($"Délka: {BlockLength:N0} B");
                 text.AppendLine($"Stav: {GetStatusText(this.Status)}");
                 if (this.ErrorsCount > 0)
-                    text.AppendLine($"Počet chyb: {ErrorsCount} z {SingleLogInfo.MaxErrorsCount}");
+                {   // Jednoprůchodový režim (Verifikace, Čitelnost) vzdává po první chybě: "z 3" by tam bylo zavádějící
+                    bool isSinglePass = (this.Status == BlockStatus.ErrorAborted && this.ErrorsCount < SingleLogInfo.MaxErrorsCount);
+                    text.AppendLine(isSinglePass ? $"Počet chyb: {ErrorsCount}" : $"Počet chyb: {ErrorsCount} z {SingleLogInfo.MaxErrorsCount}");
+                }
                 // Časy čtení a zápisu jednotlivého bloku se nezobrazují: samostatně nemají vypovídací hodnotu (fyzické čtení 256 kB, cache), nahrazuje je rychlost v okolí.
                 var speed = this.SpeedMBs;
                 if (speed.HasValue && (this.Status == BlockStatus.OK || this.Status == BlockStatus.OKAfterErrors))
@@ -2151,6 +2462,7 @@ namespace DjSoft.Tools.SDCardTester.Workers
                     case BlockStatus.OKAfterErrors: return "Přečteno po opakování";
                     case BlockStatus.WithError: return "Chyba, čeká na další pokus";
                     case BlockStatus.ErrorAborted: return "Nečitelný, vzdáno";
+                    case BlockStatus.Mismatch: return "Neshoda s cílovým souborem";
                     default: return "Čte se";
                 }
             }
@@ -2493,15 +2805,23 @@ namespace DjSoft.Tools.SDCardTester.Workers
             /// <summary>
             /// Konstruktor
             /// </summary>
-            public SingleLogInfo(SingleFileInfo fileInfo)
+            /// <param name="fileInfo"></param>
+            /// <param name="memoryOnly">true = log jen v paměti (Verifikace, Čitelnost): nenačítá se ze souboru a nikdy se neukládá</param>
+            public SingleLogInfo(SingleFileInfo fileInfo, bool memoryOnly = false)
             {
                 FileInfo = fileInfo;
+                IsMemoryOnly = memoryOnly;
                 var segmentStep = CommonSegmentLengthMin;
                 var length = segmentStep * (fileInfo.FastCopyBlockSize / segmentStep);                                                                              // Délka bloku standardní
                 BlockLength = (length < CommonSegmentLengthMin ? CommonSegmentLengthMin : (length > CommonSegmentLengthMax ? CommonSegmentLengthMax : length));     // Do rozmezí Min-Max
                 Blocks = new List<SingleBlockInfo>();
-                this.LoadLogFile();
+                if (!memoryOnly)
+                    this.LoadLogFile();
             }
+            /// <summary>
+            /// Log jen v paměti (Verifikace, Čitelnost): nenačítá se ze souboru, <see cref="SaveLogFile(bool)"/> a <see cref="SaveLogFileAsync"/> nic neukládají
+            /// </summary>
+            public bool IsMemoryOnly { get; private set; }
             /// <summary>
             /// Vizualizace
             /// </summary>
@@ -2849,6 +3169,7 @@ namespace DjSoft.Tools.SDCardTester.Workers
             /// </summary>
             public async Task SaveLogFileAsync()
             {
+                if (IsMemoryOnly) return;
                 if (SaveLogProcessing) return;
 
                 try
@@ -2866,6 +3187,9 @@ namespace DjSoft.Tools.SDCardTester.Workers
             /// </summary>
             public void SaveLogFile(bool isFinal)
             {
+                // Log jen v paměti (Verifikace, Čitelnost) se nikdy neukládá:
+                if (IsMemoryOnly) return;
+
                 // Pokud nejsem Final, a aktuálně probíhá zápis, tak tento nový požadavek ignoruji. Finální požadavek ale neignoruji!
                 if (!isFinal && SaveLogProcessing) return;
 
@@ -3134,6 +3458,11 @@ namespace DjSoft.Tools.SDCardTester.Workers
                     this.BadBlocksCount++;
                     this.BadBlocksSize += block.BlockLength;
                 }
+                if (block.Status == SingleBlockInfo.BlockStatus.Mismatch)
+                {
+                    this.MismatchBlocksCount++;
+                    this.MismatchBlocksSize += block.BlockLength;
+                }
 
                 var category = (int)SingleBlockInfo.GetCategory(block.Status, block.ErrorsCount);
                 __CategoryCount[category]++;
@@ -3200,6 +3529,14 @@ namespace DjSoft.Tools.SDCardTester.Workers
             /// Procento <see cref="BadBlocksSize"/> vůči <see cref="FileSize"/> = kolik máme zatím chyb
             /// </summary>
             public double BadBlocksPercent { get { return _GetPercent(BadBlocksSize, FileSize); } }
+            /// <summary>
+            /// Verifikace: počet bloků, jejichž obsah se liší od cílového souboru
+            /// </summary>
+            public int MismatchBlocksCount { get; private set; }
+            /// <summary>
+            /// Verifikace: celková délka bloků, jejichž obsah se liší od cílového souboru
+            /// </summary>
+            public long MismatchBlocksSize { get; private set; }
             /// <summary>
             /// Vrací procentuální hodnotu <paramref name="value"/> vůči <paramref name="total"/>, v rozsahu 0 - 100%.
             /// </summary>
@@ -3305,9 +3642,32 @@ namespace DjSoft.Tools.SDCardTester.Workers
     {
         public string InputFileNames { get; set; }
         public string OutputFilesPath { get; set; }
+        /// <summary>
+        /// Režim práce: kopírování (záchrana), verifikace, čitelnost
+        /// </summary>
+        public FileRescueMode Mode { get; set; }
 
         public bool TestAddBadBlocks { get; set; }
         public bool TestAddSimulatedWaiting { get; set; }
+    }
+    /// <summary>
+    /// Režim práce FileRescue
+    /// </summary>
+    public enum FileRescueMode
+    {
+        /// <summary>
+        /// Kopírování dat = záchrana: čte zdroj, zapisuje do cíle, vede .rescuelog, opakuje chybné bloky, navazuje po přerušení
+        /// </summary>
+        Copy,
+        /// <summary>
+        /// Verifikace: jeden průchod, čte zdroj a porovnává jej s existujícím cílovým souborem téhož jména. Nic nezapisuje (ani .rescuelog), mapa jen v paměti.
+        /// Neexistující cílový soubor se přeskočí. Výsledek se uloží do souboru "Zdraví a verifikace ....txt" ve výstupním adresáři.
+        /// </summary>
+        Verify,
+        /// <summary>
+        /// Čitelnost: jeden průchod, jen čte zdroj (kontrola čitelnosti karty, rychlosti a zdraví). Nepoužívá výstupní adresář, nic nezapisuje.
+        /// </summary>
+        ReadTest
     }
     #endregion
     #region Okno se zadáním parametrů
@@ -3359,25 +3719,36 @@ namespace DjSoft.Tools.SDCardTester.Workers
             _OutputPathLabel = new Label() { Text = "Výstupní adresář:", AutoSize = true, TabIndex = 2 };
             _OutputPathText = new TextBox() { TabIndex = 3 };
             _OutputPathButton = new Button() { Text = "...", TabIndex = 4 };
-            _OkButton = new Button() { Text = "OK", TabIndex = 5 };
-            _CancelButton = new Button() { Text = "Storno", TabIndex = 6 };
+            _CopyButton = new Button() { Text = "Kopírování dat", TabIndex = 5 };
+            _CopyButton.Font = new Font(_CopyButton.Font, FontStyle.Bold);
+            _VerifyButton = new Button() { Text = "Verifikace", TabIndex = 6 };
+            _ReadTestButton = new Button() { Text = "Čitelnost", TabIndex = 7 };
+            _CancelButton = new Button() { Text = "Storno", TabIndex = 8 };
+
+            var toolTip = new ToolTip();
+            toolTip.SetToolTip(_CopyButton, "Záchrana: čte zdrojové soubory a zapisuje je do výstupního adresáře; chybné bloky opakuje, po přerušení navazuje.");
+            toolTip.SetToolTip(_VerifyButton, "Jeden průchod: čte zdrojové soubory a porovnává je se soubory téhož jména ve výstupním adresáři. Nic nezapisuje, výsledek uloží do souboru 'Zdraví a verifikace'.");
+            toolTip.SetToolTip(_ReadTestButton, "Jeden průchod: jen čte zdrojové soubory (čitelnost, rychlost a zdraví karty). Výstupní adresář nepoužívá, nic nezapisuje.");
 
             _OutputPathButton.Click += _OutputPathButton_Click;
-            _OkButton.Click += _OkButton_Click;
+            _CopyButton.Click += (s, e) => _ActionButtonClick(FileRescueMode.Copy);
+            _VerifyButton.Click += (s, e) => _ActionButtonClick(FileRescueMode.Verify);
+            _ReadTestButton.Click += (s, e) => _ActionButtonClick(FileRescueMode.ReadTest);
             _CancelButton.Click += _CancelButton_Click;
 
-            this.Controls.AddRange(new Control[] { _InputFilesLabel, _InputFilesMemo, _OutputPathLabel, _OutputPathText, _OutputPathButton, _OkButton, _CancelButton });
-            this.AcceptButton = _OkButton;
+            this.Controls.AddRange(new Control[] { _InputFilesLabel, _InputFilesMemo, _OutputPathLabel, _OutputPathText, _OutputPathButton, _CopyButton, _VerifyButton, _ReadTestButton, _CancelButton });
+            this.AcceptButton = _CopyButton;
             this.CancelButton = _CancelButton;
 
             // Výchozí velikost okna odvodím od požadované velikosti MemoEditu (500 x 200):
             int inputLabelHeight = _InputFilesLabel.PreferredHeight;            // Víceřádkový popis
             int outputLabelHeight = _OutputPathLabel.PreferredHeight;
             int textHeight = _OutputPathText.Height;
-            int clientWidth = EdgeMargin + DefaultMemoWidth + ButtonGap + SmallButtonWidth + EdgeMargin;
+            int buttonsWidth = WideButtonWidth + 3 * (ButtonGap + ButtonWidth);
+            int clientWidth = Math.Max(EdgeMargin + DefaultMemoWidth + ButtonGap + SmallButtonWidth + EdgeMargin, EdgeMargin + buttonsWidth + EdgeMargin);
             int clientHeight = EdgeMargin + inputLabelHeight + LabelGap + DefaultMemoHeight + RowGap + outputLabelHeight + LabelGap + textHeight + RowGap + ButtonHeight + EdgeMargin;
             this.ClientSize = new Size(clientWidth, clientHeight);
-            this.MinimumSize = new Size(this.Width - DefaultMemoWidth + 200, this.Height - DefaultMemoHeight + 60);
+            this.MinimumSize = new Size(this.Width - clientWidth + EdgeMargin + buttonsWidth + EdgeMargin, this.Height - DefaultMemoHeight + 60);
 
             this.ResumeLayout(false);
             _DoLayout();
@@ -3387,7 +3758,9 @@ namespace DjSoft.Tools.SDCardTester.Workers
         private Label _OutputPathLabel;
         private TextBox _OutputPathText;
         private Button _OutputPathButton;
-        private Button _OkButton;
+        private Button _CopyButton;
+        private Button _VerifyButton;
+        private Button _ReadTestButton;
         private Button _CancelButton;
         #endregion
         #region Layout: ruční rozmístění prvků v OnResize
@@ -3402,7 +3775,7 @@ namespace DjSoft.Tools.SDCardTester.Workers
         }
         /// <summary>
         /// Rozmístí prvky podle aktuální velikosti <see cref="Form.ClientSize"/>.
-        /// MemoEdit mění Width i Height; TextBox mění Width a je vázán k dolnímu okraji; Buttony OK a Storno jsou vázány k dolnímu okraji vlevo.
+        /// MemoEdit mění Width i Height; TextBox mění Width a je vázán k dolnímu okraji; akční buttony jsou vázány k dolnímu okraji vlevo, Storno vpravo.
         /// </summary>
         private void _DoLayout()
         {
@@ -3415,10 +3788,17 @@ namespace DjSoft.Tools.SDCardTester.Workers
             int contentWidth = clientSize.Width - EdgeMargin - ButtonGap - SmallButtonWidth - EdgeMargin;
             if (contentWidth < 50) contentWidth = 50;
 
-            // Odspodu: Buttony OK a Storno
+            // Odspodu: akční Buttony vlevo (Kopírování dat je širší), Storno vpravo
             int buttonTop = clientSize.Height - EdgeMargin - ButtonHeight;
-            _OkButton.Bounds = new Rectangle(EdgeMargin, buttonTop, ButtonWidth, ButtonHeight);
-            _CancelButton.Bounds = new Rectangle(EdgeMargin + ButtonWidth + ButtonGap, buttonTop, ButtonWidth, ButtonHeight);
+            int x = EdgeMargin;
+            _CopyButton.Bounds = new Rectangle(x, buttonTop, WideButtonWidth, ButtonHeight);
+            x += WideButtonWidth + ButtonGap;
+            _VerifyButton.Bounds = new Rectangle(x, buttonTop, ButtonWidth, ButtonHeight);
+            x += ButtonWidth + ButtonGap;
+            _ReadTestButton.Bounds = new Rectangle(x, buttonTop, ButtonWidth, ButtonHeight);
+            x += ButtonWidth + ButtonGap;
+            int cancelX = Math.Max(x, clientSize.Width - EdgeMargin - ButtonWidth);
+            _CancelButton.Bounds = new Rectangle(cancelX, buttonTop, ButtonWidth, ButtonHeight);
 
             // Nad nimi: TextBox s buttonem "..." a nad ním jeho Label
             int textTop = buttonTop - RowGap - textHeight;
@@ -3439,6 +3819,7 @@ namespace DjSoft.Tools.SDCardTester.Workers
         private const int RowGap = 12;
         private const int ButtonGap = 6;
         private const int ButtonWidth = 90;
+        private const int WideButtonWidth = 130;
         private const int ButtonHeight = 28;
         private const int SmallButtonWidth = 28;
         private const int DefaultMemoWidth = 500;
@@ -3500,13 +3881,13 @@ namespace DjSoft.Tools.SDCardTester.Workers
             }
         }
         /// <summary>
-        /// Button OK = uložit data a zavřít
+        /// Akční button (Kopírování dat / Verifikace / Čitelnost) = uložit data včetně režimu a zavřít s výsledkem OK
         /// </summary>
-        /// <param name="sender"></param>
-        /// <param name="e"></param>
-        private void _OkButton_Click(object sender, EventArgs e)
+        /// <param name="mode"></param>
+        private void _ActionButtonClick(FileRescueMode mode)
         {
             _DataFromControls();
+            this.InputData.Mode = mode;
             this.DialogResult = DialogResult.OK;
             this.Close();
         }
@@ -3627,6 +4008,17 @@ namespace DjSoft.Tools.SDCardTester.Workers
         /// </summary>
         protected static int FrameHeight { get { return 10; } }
         #endregion
+        /// <summary>
+        /// Vrátí text ToolTipu se zdrojovým a (pokud existuje) cílovým souborem. Čitelnost cíl nemá.
+        /// </summary>
+        /// <param name="summary"></param>
+        /// <returns></returns>
+        protected static string GetSourceTargetToolTip(FileRescue.SummaryInfo summary)
+        {
+            if (summary?.CurrentFileName is null) return null;
+            if (String.IsNullOrEmpty(summary.CurrentFileTarget)) return $"Zdroj: {summary.CurrentFileName}";
+            return $"Zdroj: {summary.CurrentFileName}\r\nCíl: {summary.CurrentFileTarget}";
+        }
         #region Formátování hodnot
         /// <summary>
         /// Vrátí velikost ve vhodných jednotkách (B, kB, MB, GB, TB)
@@ -3669,7 +4061,7 @@ namespace DjSoft.Tools.SDCardTester.Workers
             int lineHeight = LineHeight;
 
             // 1. Soubor X z N, čas:
-            string filesText = "Záchrana souborů";
+            string filesText = GetModeTitle(summary?.Mode ?? FileRescueMode.Copy);
             if (summary != null)
             {
                 if (summary.IsFinished && summary.SourceHung)
@@ -3704,7 +4096,19 @@ namespace DjSoft.Tools.SDCardTester.Workers
             // 4. Výsledky souborů:
             if (summary != null)
             {
-                string text = $"OK: {summary.FilesOk}   S chybami: {summary.FilesWithErrors}";
+                string text;
+                switch (summary.Mode)
+                {
+                    case FileRescueMode.Verify:
+                        text = $"OK: {summary.FilesOk}   Neshoda: {summary.FilesMismatch}   Nečitelné: {summary.FilesWithErrors}";
+                        break;
+                    case FileRescueMode.ReadTest:
+                        text = $"OK: {summary.FilesOk}   Nečitelné: {summary.FilesWithErrors}";
+                        break;
+                    default:
+                        text = $"OK: {summary.FilesOk}   S chybami: {summary.FilesWithErrors}";
+                        break;
+                }
                 if (summary.FilesInterrupted > 0) text += $"   Přerušeno: {summary.FilesInterrupted}";
                 if (summary.FilesNotExists > 0) text += $"   Nenalezeno: {summary.FilesNotExists}";
                 if (summary.FilesFailed > 0) text += $"   Chyba: {summary.FilesFailed}";
@@ -3712,8 +4116,12 @@ namespace DjSoft.Tools.SDCardTester.Workers
             }
             y += lineHeight;
 
-            // 5. Nečitelné (odložené) soubory; při nenulové hodnotě zvýrazněno (Bold + barva nečitelného bloku):
-            if (summary != null)
+            // 5. Verifikace: soubory přeskočené pro nenalezený cíl; Čitelnost: nic:
+            if (summary != null && summary.Mode == FileRescueMode.Verify)
+                PaintRow(graphics, GetRow(bounds, y), $"Přeskočeno (cíl nenalezen): {summary.FilesTargetMissing}", null);
+
+            // 5. Kopírování: nečitelné (odložené) soubory; při nenulové hodnotě zvýrazněno (Bold + barva nečitelného bloku):
+            if (summary != null && summary.Mode == FileRescueMode.Copy)
             {
                 string text = $"Počet nečitelných souborů: {summary.FilesDeferred}";
                 if (summary.FilesDeferred > 0)
@@ -3727,9 +4135,21 @@ namespace DjSoft.Tools.SDCardTester.Workers
         }
         protected override string GetToolTipText()
         {
-            var summary = this.Summary;
-            if (summary?.CurrentFileName is null) return null;
-            return $"Zdroj: {summary.CurrentFileName}\r\nCíl: {summary.CurrentFileTarget}";
+            return GetSourceTargetToolTip(this.Summary);
+        }
+        /// <summary>
+        /// Vrátí titulek akce podle režimu
+        /// </summary>
+        /// <param name="mode"></param>
+        /// <returns></returns>
+        public static string GetModeTitle(FileRescueMode mode)
+        {
+            switch (mode)
+            {
+                case FileRescueMode.Verify: return "Verifikace souborů";
+                case FileRescueMode.ReadTest: return "Čitelnost souborů";
+                default: return "Záchrana souborů";
+            }
         }
         protected override int CurrentOptimalHeight { get { return OptimalHeight; } }
         /// <summary>
@@ -3772,7 +4192,7 @@ namespace DjSoft.Tools.SDCardTester.Workers
             // 4. Bloky podle kategorie = legenda barev mapy:
             var speedRange = this.SpeedRange;
             bool isShaded = (speedRange != null && speedRange.Enabled && speedRange.IsValid);
-            foreach (var category in CategoryOrder)
+            foreach (var category in GetCategoryOrder(summary?.Mode ?? FileRescueMode.Copy))
             {
                 var row = GetRow(bounds, y);
                 int boxSize = row.Height - 5;
@@ -3874,14 +4294,30 @@ namespace DjSoft.Tools.SDCardTester.Workers
             if (summary.CurrentFileStatus == FileRescue.FileStatus.NotExists) return "Soubor neexistuje";
             if (summary.CurrentFileDeferred) return "Nečitelný soubor – odložen";
             if (summary.IsFinished || summary.CurrentFileStatus == FileRescue.FileStatus.Finished) return "Soubor dokončen";
+            if (summary.Mode == FileRescueMode.Verify) return "Verifikace souboru";
+            if (summary.Mode == FileRescueMode.ReadTest) return "Čtení souboru";
             string prefix = (summary.IsSecondWave ? "Opakovaný pokus: " : "");
             if (summary.CurrentErrorLevel <= 0) return prefix + "1. průchod souborem";
             return prefix + $"Opakované čtení chyb: pokus {summary.CurrentErrorLevel + 1} z {FileRescue.SingleLogInfo.MaxErrorsCount}";
         }
         /// <summary>
-        /// Pořadí kategorií v tabulce
+        /// Vrátí pořadí kategorií v tabulce podle režimu: jednoprůchodové režimy nemají kategorie opakovaného čtení, Neshodu má jen Verifikace
         /// </summary>
-        private static readonly FileRescue.SingleBlockInfo.BlockCategory[] CategoryOrder = new FileRescue.SingleBlockInfo.BlockCategory[]
+        /// <param name="mode"></param>
+        /// <returns></returns>
+        private static FileRescue.SingleBlockInfo.BlockCategory[] GetCategoryOrder(FileRescueMode mode)
+        {
+            switch (mode)
+            {
+                case FileRescueMode.Verify: return CategoryOrderVerify;
+                case FileRescueMode.ReadTest: return CategoryOrderReadTest;
+                default: return CategoryOrderCopy;
+            }
+        }
+        /// <summary>
+        /// Pořadí kategorií v tabulce: Kopírování
+        /// </summary>
+        private static readonly FileRescue.SingleBlockInfo.BlockCategory[] CategoryOrderCopy = new FileRescue.SingleBlockInfo.BlockCategory[]
         {
             FileRescue.SingleBlockInfo.BlockCategory.Ok,
             FileRescue.SingleBlockInfo.BlockCategory.OkAfterErrors,
@@ -3890,11 +4326,28 @@ namespace DjSoft.Tools.SDCardTester.Workers
             FileRescue.SingleBlockInfo.BlockCategory.Aborted,
             FileRescue.SingleBlockInfo.BlockCategory.Reading
         };
+        /// <summary>
+        /// Pořadí kategorií v tabulce: Verifikace
+        /// </summary>
+        private static readonly FileRescue.SingleBlockInfo.BlockCategory[] CategoryOrderVerify = new FileRescue.SingleBlockInfo.BlockCategory[]
+        {
+            FileRescue.SingleBlockInfo.BlockCategory.Ok,
+            FileRescue.SingleBlockInfo.BlockCategory.Mismatch,
+            FileRescue.SingleBlockInfo.BlockCategory.Aborted,
+            FileRescue.SingleBlockInfo.BlockCategory.Reading
+        };
+        /// <summary>
+        /// Pořadí kategorií v tabulce: Čitelnost
+        /// </summary>
+        private static readonly FileRescue.SingleBlockInfo.BlockCategory[] CategoryOrderReadTest = new FileRescue.SingleBlockInfo.BlockCategory[]
+        {
+            FileRescue.SingleBlockInfo.BlockCategory.Ok,
+            FileRescue.SingleBlockInfo.BlockCategory.Aborted,
+            FileRescue.SingleBlockInfo.BlockCategory.Reading
+        };
         protected override string GetToolTipText()
         {
-            var summary = this.Summary;
-            if (summary?.CurrentFileName is null) return null;
-            return $"Zdroj: {summary.CurrentFileName}\r\nCíl: {summary.CurrentFileTarget}";
+            return GetSourceTargetToolTip(this.Summary);
         }
         protected override int CurrentOptimalHeight { get { return OptimalHeight; } }
         /// <summary>

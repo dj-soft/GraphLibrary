@@ -1469,13 +1469,15 @@ namespace DjSoft.Tools.SDCardTester
             if (value == 0 && ratio > 0d) value = 1;
             _TaskProgressValue = value;
 
-            bool hasError = (summary.FilesWithErrors > 0 || summary.FilesFailed > 0 || summary.FilesDeferred > 0 || summary.SourceNotRespondingSeconds.HasValue || (summary.CurrentStatistic?.BadBlocksCount ?? 0) > 0);
+            bool hasError = (summary.FilesWithErrors > 0 || summary.FilesFailed > 0 || summary.FilesDeferred > 0 || summary.FilesMismatch > 0 || summary.SourceNotRespondingSeconds.HasValue ||
+                             (summary.CurrentStatistic?.BadBlocksCount ?? 0) > 0 || (summary.CurrentStatistic?.MismatchBlocksCount ?? 0) > 0);
             _TaskProgressState = (this.RunState == RunState.Pause ? ThumbnailProgressState.Paused :
                                  (hasError ? ThumbnailProgressState.Error : ThumbnailProgressState.Normal));
 
-            // TaskBar: Titulek aplikace = "42% File Rescue"
+            // TaskBar: Titulek aplikace = "42% File Rescue" / "42% Verifikace" / "42% Čitelnost"
             //  Procenta na začátku: Windows při více oknech v TaskBaru text zkracují zprava, procenta tak zůstanou vidět.
-            this.AppTitleTextCurrent = $"{((int)Math.Floor(100d * ratio)).ToString()}% File Rescue";
+            string modeText = (summary.Mode == FileRescueMode.Verify ? "Verifikace" : (summary.Mode == FileRescueMode.ReadTest ? "Čitelnost" : "File Rescue"));
+            this.AppTitleTextCurrent = $"{((int)Math.Floor(100d * ratio)).ToString()}% {modeText}";
         }
         private FileRescue _FileRescuer;
         /// <summary>
