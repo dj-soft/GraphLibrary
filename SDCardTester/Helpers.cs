@@ -379,6 +379,7 @@ namespace DjSoft.Tools.SDCardTester
         public static Pen GetPen(Color color, float width = 1f)
         {
             width = (width < 0.2f ? 0.2f : (width > 12f ? 12f : width));
+            color = _GetPlainColor(color);
             if (__Pen is null) __Pen = new Pen(Color.Black);
             if (__Pen.Color != color) __Pen.Color = color;
             if (__Pen.Width != width) __Pen.Width = width;
@@ -392,11 +393,24 @@ namespace DjSoft.Tools.SDCardTester
         /// <returns></returns>
         public static Brush GetSolidBrush(Color color)
         {
+            color = _GetPlainColor(color);
             if (__SolidBrush is null) __SolidBrush = new SolidBrush(Color.White);
             if (__SolidBrush.Color != color) __SolidBrush.Color = color;
             return __SolidBrush;
         }
         private static SolidBrush __SolidBrush;
+        /// <summary>
+        /// Systémovou barvu (např. <see cref="SystemColors.Control"/> = výchozí BackColor) převede na prostou ARGB barvu.
+        /// Důvod: sdílený Pen / SolidBrush se při každém přepnutí na systémovou barvu registruje do statického seznamu System.Drawing.SystemColorTracker
+        /// (přes WeakReference), a protože sdílený objekt nikdy nezanikne, seznam by s každým překreslením trvale rostl.
+        /// Barva se nastavuje při každém kreslení, takže sledování změny systémových barev nepotřebujeme.
+        /// </summary>
+        /// <param name="color"></param>
+        /// <returns></returns>
+        private static Color _GetPlainColor(Color color)
+        {
+            return (color.IsSystemColor ? Color.FromArgb(color.ToArgb()) : color);
+        }
         /// <summary>
         /// Vrátí 3D Brush. Je vyroben na zakázku a musí se Disposovat.
         /// </summary>

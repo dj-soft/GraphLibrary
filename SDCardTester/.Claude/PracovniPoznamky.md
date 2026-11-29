@@ -204,6 +204,21 @@ Dokument pro navázání práce v další session. Popisuje **aktuální stav** 
 2. **Čtení obsahu (`ContentRead`)**: levý panel zobrazuje 4 fáze testovacích souborů, akce ale běží ve fázi `ReadAnyContent`, pro kterou control není → panel se možná nemění. Zjistit, zda je to záměr.
 3. Varování kompilátoru v `FileRescue.cs`: CS4014 (`SaveLogFileAsync()` bez `await`), CS0168 (nepoužité proměnné výjimek); CS0168 i v `LinearMapControl.cs`. Neškodné.
 
+## Spotřeba paměti FileRescue – OPRAVENO 2026-11-29, ověřeno autorem v aplikaci (snapshot po přechodu na další soubor: SingleBlockInfo −30 634, zbývá jen 508 bloků nového souboru)
+- **Příznak:** paměť procesu za běhu karty stále rostla (z asi 36 MB na 185 MB po celé kartě). Spadla až po spuštění další karty, protože tehdy se zahodila celá stará instance `FileRescue`.
+- **Diagnóza** (VS Diagnostic Tools, snapshoty při 13 % a 41 % karty): 39,7 MB ze 41,5 MB spravované haldy byly `SingleBlockInfo` (asi 100 B na blok). Cesta ke kořeni: `SingleLogInfo` → `SingleFileInfo.CurrentLog`. Každý zpracovaný soubor si držel log se všemi bloky až do konce běhu. Nešlo o neuklizené smetí, GC pracoval správně.
+- **Oprava 1:**
+  - `SingleFileInfo.ReleaseLog()` uvolní log (a pro jistotu doplní `FinalStatistic`).
+  - `_PrepareSingleFile` uvolní log předchozího souboru až **po** přepnutí `__CurrentFile` na nový soubor. GUI tak nikdy nesáhne na uvolněný log a mapa po skončení běhu dál ukazuje poslední soubor.
+  - Souhrn i reporty berou `FinalStatistic`. Druhá vlna log znovu načte (`LoadLog`).
+- **Druhý, menší únik:** `WeakReference` ve statickém `System.Drawing.Internal.SystemColorTracker.list` (+40 000 za jeden běh).
+  - Sdílený `Painter.GetSolidBrush` / `GetPen` se při každém překreslení přepnul na systémovou barvu (`this.BackColor` = `SystemColors.Control`, `ForeColor` = `ControlText`). Každé takové přepnutí štětec znovu zaregistrovalo do trackeru.
+  - Štětec nezaniká, takže seznam rostl po celou dobu běhu aplikace.
+- **Oprava 2:** `Painter._GetPlainColor()` převádí systémovou barvu na prostou ARGB. Barva se nastavuje při každém kreslení, takže sledování změny systémových barev není potřeba.
+- **Test** (`test_memory.ps1`, scratchpad):
+  - Kopírování, Verifikace i Čitelnost na 6 souborech: po běhu má log jen poslední soubor, `FinalStatistic` mají všechny, souhrn je OK a mapa má 160 bloků.
+  - Tracker: bez opravy +1000 záznamů na 1000 přepnutí, s opravou 0.
+
 ## FileRescue: režimy Verifikace a Čitelnost – PŘIDÁNO 2026-11-28, ověřeno autorem v aplikaci (Kopírování beze změny; Verifikace: rychlost, barvy, výstupní adresář beze změn; soubor „Zdraví a verifikace“ po Stop: úplný soupis, OK / Nedokončeno / Nezpracováno). Čitelnost ověřena autorem 2026-11-29 – vše v pořádku
 - Účel: Verifikace = prověření zachráněného souboru (shoda zdroje s cílem). Čitelnost = opakovaná kontrola karty (čitelnost, rychlost, zdraví). Nejde o záchranu dat.
 - Rozhodnutí autora 2026-11-28:

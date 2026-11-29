@@ -1183,7 +1183,13 @@ namespace DjSoft.Tools.SDCardTester.Workers
         {
             if (Stopping) return false;
 
+            // Log předchozího souboru uvolníme až po přepnutí na nový soubor: GUI čte bloky přes __CurrentFile, takže mapa nikdy nesáhne
+            //  na uvolněný log, a log posledního souboru zůstane po skončení běhu zobrazen v mapě. Bez uvolnění by se v paměti hromadily
+            //  bloky všech souborů karty (řádově 100 MB).
+            var previousFile = __CurrentFile;
             __CurrentFile = fileInfo;
+            if (previousFile != null && !Object.ReferenceEquals(previousFile, fileInfo))
+                previousFile.ReleaseLog();
             try
             {   // CheckFile čte metadata zdroje => zamrzlá karta by zablokovala i Stop, proto s hlídáním:
                 _SourceIo(() => { fileInfo.CheckFile(); return true; });
@@ -2112,6 +2118,16 @@ namespace DjSoft.Tools.SDCardTester.Workers
             {
                 CurrentLog = new SingleLogInfo(this, memoryOnly);
                 SourceFileStatus = CurrentLog.DestinationLogExists ? FileStatus.LogLoaded : FileStatus.LogPrepared;
+            }
+            /// <summary>
+            /// Uvolní log zpracovaného souboru (mapu všech jeho bloků), aby po dobu běhu nezůstávaly v paměti bloky všech souborů karty.
+            /// Konečné hodnoty souboru jsou uchovány v <see cref="FinalStatistic"/>. Při 2. vlně se log načte znovu (<see cref="LoadLog(bool)"/>).
+            /// </summary>
+            public void ReleaseLog()
+            {
+                if (FinalStatistic is null && CurrentLog != null)
+                    FinalStatistic = CurrentLog.Statistic;
+                CurrentLog = null;
             }
             /// <summary>
             /// Verifikace: cílový soubor nebyl nalezen, soubor se přeskočí
