@@ -23,9 +23,8 @@ namespace DjSoft.Tools.SDCardTester
             ToolbarInitialize();
             StatusBarInitialize();
             InitializeProgress();
-            InitContent();
-            _VisualMapInitialize();
-            ShowProperties();
+            _VisualMapInitialize();                          // Před InitContent: výběr disku v Combo už plní mapu (ShowProperties), a ta potřebuje paletu Skin
+            InitContent();                                   // InitDrives => výběr disku v Combo => ShowProperties (dříve se zde volalo ještě jednou)
             InitEvents();
             ResumeLayouts();
             ShowControls(ActionState.Dialog, true);
@@ -188,14 +187,16 @@ namespace DjSoft.Tools.SDCardTester
         /// </summary>
         private void InitDrives()
         {
+            // Disky načteme jednou (hlídaně na pozadí) a oba pokusy o naplnění Combo použijí tytéž snímky:
+            var snapshots = DriveSnapshot.GetAll();
             this._SetIsOnlyRemovable(true, false, false);
-            int driveCount = FillDrives();
+            int driveCount = FillDrives(snapshots);
             if (driveCount == 0)
             {
                 this._SetIsOnlyRemovable(false, false, false);
-                driveCount = FillDrives();
+                driveCount = FillDrives(snapshots);
             }
-            this._SetIsOnlyRemovable(this.IsOnlyRemovable, true, true);
+            this._SetIsOnlyRemovable(this.IsOnlyRemovable, true, false);           // Jen ikona buttonu; Combo je již naplněno (dříve se zde plnilo potřetí)
         }
         /// <summary>
         /// Jsou zobrazeny pouze vyjímatelné disky?
@@ -698,6 +699,10 @@ namespace DjSoft.Tools.SDCardTester
                 int unitMask = System.Runtime.InteropServices.Marshal.ReadInt32(lParam, 12);
                 int flags = System.Runtime.InteropServices.Marshal.ReadInt16(lParam, 16);
 
+                DriveTrace.Write($"WM_DEVICECHANGE {(isArrival ? "ARRIVAL" : "REMOVECOMPLETE")} {_GetDriveLetters(unitMask)}, flags {flags}");
+                // Nově připojené zařízení: na písmenu může být jiné médium než to, na které dřívější dotaz visí => dovolíme nový dotaz:
+                if (isArrival)
+                    DriveSnapshot.ForgetPending(_GetDriveLetterList(unitMask));
                 _DrivesChangedNotify(isArrival, ((flags & DBTF_MEDIA) != 0), unitMask);
             }
             catch { }
@@ -761,13 +766,23 @@ namespace DjSoft.Tools.SDCardTester
         /// <returns></returns>
         private static string _GetDriveLetters(int unitMask)
         {
+            var letters = _GetDriveLetterList(unitMask).Select(l => l + ":").ToList();
+            return (letters.Count > 0 ? String.Join(", ", letters) : "?");
+        }
+        /// <summary>
+        /// Vrátí písmena jednotek z bitové masky, např. "H"
+        /// </summary>
+        /// <param name="unitMask"></param>
+        /// <returns></returns>
+        private static List<string> _GetDriveLetterList(int unitMask)
+        {
             var letters = new List<string>();
             for (int i = 0; i < 26; i++)
             {
                 if ((unitMask & (1 << i)) != 0)
-                    letters.Add(((char)('A' + i)).ToString() + ":");
+                    letters.Add(((char)('A' + i)).ToString());
             }
-            return (letters.Count > 0 ? String.Join(", ", letters) : "?");
+            return letters;
         }
         /// <summary>
         /// ID budíku <see cref="WatchTimer"/> pro odložený refresh seznamu disků. Opakovaná zpráva o změně tento budík posune.
@@ -860,11 +875,13 @@ namespace DjSoft.Tools.SDCardTester
                     CurrentDataPanelState = state;
                 }
 
-                this.ToolActionAnalyseButton.Enabled = newStateDialog;
-                this.ToolActionRescueButton.Enabled = newStateDialog;
-                this.ToolActionReadAnyButton.Enabled = newStateDialog;
-                this.ToolActionWriteDataButton.Enabled = newStateDialog;
-                this.ToolActionReadDataButton.Enabled = newStateDialog;
+                // Akce jen pro vybraný disk, který odpovídá (vadná karta = disk neodpovídá), viz též _ShowDriveActionsEnabled():
+                bool driveActionsEnabled = newStateDialog && __SelectedDriveUsable;
+                this.ToolActionAnalyseButton.Enabled = driveActionsEnabled;
+                this.ToolActionRescueButton.Enabled = driveActionsEnabled;
+                this.ToolActionReadAnyButton.Enabled = driveActionsEnabled;
+                this.ToolActionWriteDataButton.Enabled = driveActionsEnabled;
+                this.ToolActionReadDataButton.Enabled = driveActionsEnabled;
 
                 this.ToolFlowControlPauseButton.Visible = newStateWorking;
                 this.ToolFlowControlStopButton.Visible = newStateWorking;
@@ -1013,15 +1030,6 @@ namespace DjSoft.Tools.SDCardTester
             }
         }
         /// <summary>
-        /// Do mapy <see cref="LinearMapControl"/> načte a vepíše základní informace o daném disku <paramref name="drive"/> (velikost, obsazenost, testovací data).
-        /// </summary>
-        /// <param name="drive"></param>
-        private void _VisualMapPanelFillBasicData(System.IO.DriveInfo drive)
-        {
-            var fileGroups = DriveAnalyser.GetFileGroupsForDrive(drive, DriveAnalyser.AnalyseCriteriaType.Default, out long totalSize);
-            _VisualMapFillFromItems(fileGroups, totalSize);
-        }
-        /// <summary>
         /// Do mapy <see cref="LinearMapControl"/> vloží prvky mapy dle <paramref name="mapItems"/>. Volitelně nastaví <paramref name="totalSize"/>.
         /// </summary>
         /// <param name="mapItems"></param>
@@ -1082,18 +1090,14 @@ namespace DjSoft.Tools.SDCardTester
         /// </summary>
         public System.IO.DriveInfo SelectedDrive
         {
-            get
-            {
-                TextDataInfo selectedItem = this.ToolDriveCombo.SelectedItem as TextDataInfo;
-                return selectedItem?.Data as System.IO.DriveInfo;
-            }
+            get { return SelectedDriveSnapshot?.Drive; }
             set
             {
                 string name = value?.Name;
                 object selectedItem = null;
                 foreach (var item in this.ToolDriveCombo.Items)
                 {
-                    if (item is TextDataInfo info && info.Data is System.IO.DriveInfo driveInfo && String.Equals(driveInfo.Name, name))
+                    if (item is TextDataInfo info && info.Data is DriveSnapshot snapshot && String.Equals(snapshot.Name, name))
                     {
                         selectedItem = item;
                         break;
@@ -1103,34 +1107,47 @@ namespace DjSoft.Tools.SDCardTester
             }
         }
         /// <summary>
-        /// Naplní seznam Drives
+        /// Snímek aktuálně vybraného disku, jak byl načten při plnění seznamu disků
         /// </summary>
-        /// <returns></returns>
-        private int FillDrives()
+        private DriveSnapshot SelectedDriveSnapshot
         {
+            get
+            {
+                TextDataInfo selectedItem = this.ToolDriveCombo.SelectedItem as TextDataInfo;
+                return selectedItem?.Data as DriveSnapshot;
+            }
+        }
+        /// <summary>
+        /// Naplní seznam Drives.
+        /// Údaje o discích se čtou hlídaně na pozadí (<see cref="DriveSnapshot"/>): disk, který neodpoví včas (vadná karta), se zobrazí s textem "(neodpovídá)".
+        /// </summary>
+        /// <param name="snapshots">Již načtené snímky disků (aby je <see cref="InitDrives"/> nemusel číst dvakrát); null = načíst nyní</param>
+        /// <returns></returns>
+        private int FillDrives(DriveSnapshot[] snapshots = null)
+        {
+            if (snapshots is null) snapshots = DriveSnapshot.GetAll();
+
             int driveCount = 0;
             bool onlyRemovable = this.IsOnlyRemovable;
-            decimal oneKB = 1024m;
-            decimal oneMB = oneKB * oneKB;
-            decimal oneGB = oneKB * oneKB * oneKB;
+            decimal oneGB = 1024m * 1024m * 1024m;
             string selectedName = SelectedDrive?.Name;
             TextDataInfo selectedItem = null;
 
             var driveCombo = this.ToolDriveCombo;
             driveCombo.Items.Clear();
-            var drives = System.IO.DriveInfo.GetDrives();
-            foreach (var drive in drives)
+            foreach (var snapshot in snapshots)
             {
-                if (!drive.IsReady) continue;
-                if (onlyRemovable && drive.DriveType != System.IO.DriveType.Removable) continue;
+                // Nepřipravené disky (prázdná čtečka) a chybové nenabízíme; neodpovídající ano = uživatel vidí, že karta je připojena, ale vadná:
+                if (!snapshot.IsReady && !snapshot.IsNotResponding) continue;
+                // Typ neodpovídajícího disku nemusí být znám: pak jej nabídneme i v režimu "jen vyměnitelné":
+                if (onlyRemovable && snapshot.DriveType.HasValue && snapshot.DriveType.Value != System.IO.DriveType.Removable) continue;
 
-                string name = drive.Name;
-                string label = drive.VolumeLabel;
-                string total = Math.Round((decimal)drive.TotalSize / oneGB, 1).ToString("### ##0.0") + " GB";
-                string text = $"{name}    '{label}'    [{total}]";
-                TextDataInfo info = new TextDataInfo() { Text = text, Data = drive };
+                string text = (snapshot.IsReady ?
+                    $"{snapshot.Name}    '{snapshot.VolumeLabel}'    [{Math.Round((decimal)snapshot.TotalSize / oneGB, 1).ToString("### ##0.0")} GB]" :
+                    $"{snapshot.Name}    (neodpovídá)");
+                TextDataInfo info = new TextDataInfo() { Text = text, Data = snapshot };
                 driveCombo.Items.Add(info);
-                if (selectedItem is null || String.Equals(drive.Name, selectedName))
+                if (selectedItem is null || String.Equals(snapshot.Name, selectedName))
                     selectedItem = info;
                 driveCount++;
             }
@@ -1138,16 +1155,62 @@ namespace DjSoft.Tools.SDCardTester
             return driveCount;
         }
         /// <summary>
-        /// Načte a zobrazí vlastnosti aktuálně vybraného <see cref="SelectedDrive"/>, provede aktuální načtení dat
+        /// Načte a zobrazí vlastnosti aktuálně vybraného <see cref="SelectedDrive"/>, provede aktuální načtení dat.
+        /// Vše hlídaně na pozadí: pokud disk neodpovídá, panel to zobrazí, mapa zůstane prázdná a akce nad diskem se zakážou.
         /// </summary>
         private void ShowProperties()
         {
-            var selectedDrive = SelectedDrive;
-            if (selectedDrive != null) selectedDrive = new System.IO.DriveInfo(selectedDrive.Name);     // = refresh
+            var snapshot = SelectedDriveSnapshot;
+            // Snímek z plnění seznamu je čerstvý (Combo se právě naplnilo): nebudeme disk číst znovu. Jinak = refresh:
+            if (snapshot != null && (DateTime.Now - snapshot.Created).TotalMilliseconds > DriveSnapshotFreshMiliseconds)
+                snapshot = DriveSnapshot.Get(new System.IO.DriveInfo(snapshot.Name));
 
-            this.DriveInfoPanel.ShowProperties(selectedDrive);
-            _VisualMapPanelFillBasicData(selectedDrive);
+            this.DriveInfoPanel.ShowProperties(snapshot);
+            _VisualMapPanelFillBasicData(snapshot);
+            __SelectedDriveUsable = (snapshot?.IsReady ?? false);
+            _ShowDriveActionsEnabled();
         }
+        /// <summary>
+        /// Do mapy <see cref="LinearMapControl"/> načte a vepíše základní informace o daném disku (velikost, obsazenost, testovací data).
+        /// Čtení probíhá hlídaně na pozadí (výpis testovacích souborů čte adresář karty); pokud disk neodpovídá, mapa zůstane prázdná.
+        /// </summary>
+        /// <param name="snapshot"></param>
+        private void _VisualMapPanelFillBasicData(DriveSnapshot snapshot)
+        {
+            DriveAnalyser.FileGroup[] fileGroups = new DriveAnalyser.FileGroup[0];
+            long totalSize = 0L;
+            if (snapshot != null && snapshot.IsReady)
+            {
+                var drive = snapshot.Drive;
+                if (DriveSnapshot.TryRun(snapshot.Name, "Mapa", () => { var groups = DriveAnalyser.GetFileGroupsForDrive(drive, DriveAnalyser.AnalyseCriteriaType.Default, out long size); return Tuple.Create(groups, size); }, out var result))
+                {
+                    fileGroups = result.Item1;
+                    totalSize = result.Item2;
+                }
+            }
+            _VisualMapFillFromItems(fileGroups, totalSize);
+        }
+        /// <summary>
+        /// Akce (Analýza, Záchrana, Čitelnost, Zápis, Kontrola) povolí jen ve stavu Dialog a jen pro vybraný disk, který odpovídá.
+        /// Totéž pravidlo platí v <see cref="ShowControls(ActionState, bool)"/> při změně stavu okna.
+        /// </summary>
+        private void _ShowDriveActionsEnabled()
+        {
+            bool enabled = (CurrentState == ActionState.Dialog && __SelectedDriveUsable);
+            this.ToolActionAnalyseButton.Enabled = enabled;
+            this.ToolActionRescueButton.Enabled = enabled;
+            this.ToolActionReadAnyButton.Enabled = enabled;
+            this.ToolActionWriteDataButton.Enabled = enabled;
+            this.ToolActionReadDataButton.Enabled = enabled;
+        }
+        /// <summary>
+        /// Vybraný disk odpovídá a je připraven = lze nad ním spouštět akce
+        /// </summary>
+        private bool __SelectedDriveUsable;
+        /// <summary>
+        /// Snímek disku mladší než tato doba se při zobrazení vlastností nečte znovu
+        /// </summary>
+        private const int DriveSnapshotFreshMiliseconds = 1000;
         #endregion
         #region Akce: Analýza obsahu disku
         /// <summary>

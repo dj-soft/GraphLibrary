@@ -48,14 +48,18 @@ namespace DjSoft.Tools.SDCardTester.Workers
 
             if (drive != null)
             {
+                // Každá hodnota se čte z disku jen jednou. Pozor: u vadné karty mohou dotazy viset, proto se metoda z GUI volá hlídaně (DriveSnapshot.TryRun):
                 totalSize = drive.TotalSize;
                 if (totalSize < 0L) totalSize = 0L;
+                long driveTotalSize = totalSize;
+                long driveTotalFree = drive.TotalFreeSpace;
+                long driveAvailableFree = drive.AvailableFreeSpace;
 
-                long usedSize = totalSize - drive.TotalFreeSpace;
+                long usedSize = totalSize - driveTotalFree;
                 if (usedSize < 0L) usedSize = 0L;
-                long otherSize = drive.TotalFreeSpace - drive.AvailableFreeSpace;
+                long otherSize = driveTotalFree - driveAvailableFree;
                 if (otherSize < 0L) otherSize = 0L;
-                long freeSize = drive.TotalSize - usedSize - otherSize;
+                long freeSize = driveTotalSize - usedSize - otherSize;
                 if (freeSize < 0L) freeSize = 0L;
 
                 int order = 0;

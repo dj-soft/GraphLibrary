@@ -11,7 +11,7 @@ namespace DjSoft.Tools.SDCardTester
 {
     /// <summary>
     /// Vizuální control zobrazující informace o disku.
-    /// Reálné informace o určitém disku se zobrazí voláním metody <see cref="ShowProperties(DriveInfo)"/>.
+    /// Reálné informace o určitém disku se zobrazí voláním metody <see cref="ShowProperties(Workers.DriveSnapshot)"/>.
     /// </summary>
     public class DriveInfoPanel : Panel
     {
@@ -113,22 +113,38 @@ namespace DjSoft.Tools.SDCardTester
         private Label DriveAvailableLabel;
         private TextBox DriveAvailableText;
         /// <summary>
-        /// Do svých prvků vepíše hodnoty z dodaného <see cref="DriveInfo"/>
+        /// Do svých prvků vepíše hodnoty z dodaného snímku disku <see cref="Workers.DriveSnapshot"/>.
+        /// Snímek je načten hlídaně na pozadí, zde se už na disk nesahá (u vadné karty by dotaz zablokoval GUI).
+        /// Disk, který neodpovídá, zobrazí s textem "Disk neodpovídá" a bez možnosti změny jmenovky.
         /// </summary>
-        /// <param name="selectedDrive"></param>
-        internal void ShowProperties(DriveInfo selectedDrive)
+        /// <param name="snapshot"></param>
+        internal void ShowProperties(Workers.DriveSnapshot snapshot)
         {
-            this.__VolumeLabelOriginal = selectedDrive?.VolumeLabel ?? "";
+            bool isReady = (snapshot?.IsReady ?? false);
+            this.__VolumeLabelOriginal = (isReady ? snapshot.VolumeLabel : null) ?? "";
             this._VolumeLabelDisplayed = this.__VolumeLabelOriginal;
-            this.DriveNameText.Text = selectedDrive?.Name ?? "";
-            this.DriveTypeText.Text = selectedDrive?.DriveType.ToString() ?? "";
-            this.DriveFormatText.Text = selectedDrive?.DriveFormat.ToString() ?? "";
-            this.DriveCapacityText.Text = getCapacityText(selectedDrive?.TotalSize);
-            this.DriveFreeText.Text = getCapacityText(selectedDrive?.TotalFreeSpace);
-            this.DriveAvailableText.Text = getCapacityText(selectedDrive?.AvailableFreeSpace);
+            this.DriveVolumeText.Enabled = isReady;
+            this.DriveNameText.Text = snapshot?.Name ?? "";
+            this.DriveTypeText.Text = snapshot?.DriveType?.ToString() ?? "";
+            this.DriveFormatText.Text = (isReady ? snapshot.DriveFormat : getStateText(snapshot)) ?? "";
+            this.DriveCapacityText.Text = getCapacityText(isReady ? (long?)snapshot.TotalSize : null);
+            this.DriveFreeText.Text = getCapacityText(isReady ? (long?)snapshot.TotalFreeSpace : null);
+            this.DriveAvailableText.Text = getCapacityText(isReady ? (long?)snapshot.AvailableFreeSpace : null);
 
-            this.__VolumeDriveName = selectedDrive?.Name ?? "";
+            this.__VolumeDriveName = (isReady ? snapshot.Name : "");
             _DriveVolumeApplyRefreshEnabled();
+
+            string getStateText(Workers.DriveSnapshot s)
+            {
+                if (s is null) return "";
+                switch (s.State)
+                {
+                    case Workers.DriveSnapshot.SnapshotState.NotResponding: return "Disk neodpovídá";
+                    case Workers.DriveSnapshot.SnapshotState.NotReady: return "Disk není připraven";
+                    case Workers.DriveSnapshot.SnapshotState.Error: return "Chyba: " + s.ErrorText;
+                }
+                return "";
+            }
 
             string getCapacityText(long? capacity)
             {

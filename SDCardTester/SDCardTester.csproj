@@ -51,10 +51,12 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="Application\App.cs" />
+    <Compile Include="Application\DriveTrace.cs" />
     <Compile Include="Workers\DriveAnalyser.cs" />
     <Compile Include="Components\DriveInfo.cs">
       <SubType>Component</SubType>
     </Compile>
+    <Compile Include="Workers\DriveSnapshot.cs" />
     <Compile Include="Workers\DriveTester.cs" />
     <Compile Include="Workers\BackWorker.cs" />
     <Compile Include="Helpers.cs" />

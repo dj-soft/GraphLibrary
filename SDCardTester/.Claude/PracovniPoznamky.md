@@ -204,6 +204,61 @@ Dokument pro navázání práce v další session. Popisuje **aktuální stav** 
 2. **Čtení obsahu (`ContentRead`)**: levý panel zobrazuje 4 fáze testovacích souborů, akce ale běží ve fázi `ReadAnyContent`, pro kterou control není → panel se možná nemění. Zjistit, zda je to záměr.
 3. Varování kompilátoru v `FileRescue.cs`: CS4014 (`SaveLogFileAsync()` bez `await`), CS0168 (nepoužité proměnné výjimek); CS0168 i v `LinearMapControl.cs`. Neškodné.
 
+## Vadná karta blokuje aplikaci – ETAPA 1 (diagnostický log) a ETAPA 2 (oprava) 2026-11-30; ověřeno autorem s vadnou kartou
+- **Ověření autorem (2026-11-30):**
+  - Start se zasunutou kartou: okno se zobrazí asi po 2 s s vybraným „H: (neodpovídá)“.
+  - Zavření křížkem: proces skončí ihned a ve Správci úloh nezůstane.
+  - Vložení karty za běhu: „Připojen disk H:“, disk se automaticky vybere a zobrazí jako neodpovídající.
+- **Doplněno na žádost autora:** pro neodpovídající disk je zakázaná i Záchrana (FileRescue), stejně jako ostatní akce. Pravidlo platí na dvou místech: `ShowControls` (změna stavu okna) a `_ShowDriveActionsEnabled` (po `ShowProperties`).
+- **Výsledek logu z etapy 1 (autor):** v obou případech (a i b) visí `H:\ IsReady` v GUI vlákně přes 4,5 minuty bez návratu. Zdravé disky odpovídají za 0–3 ms. Při startu se navíc `FillDrives` i `ShowProperties` volaly 3×.
+- **Etapa 2: `Workers\DriveSnapshot.cs`.**
+  - Snímek disku se čte jedním průchodem ve vlákně na pozadí: nejprve `DriveType` (nečte médium), potom `IsReady`, a u připraveného disku ještě jmenovka, formát a velikosti.
+  - `GetAll()` dotazuje všechny disky paralelně a GUI čeká nejvýš `QueryTimeoutMiliseconds` = 2000 ms. `Get(drive)` čte jeden disk.
+  - Nedoběhnutý dotaz dostane stav `NotResponding` a vlákno se opustí (LongRunning = background vlákno, ukončení aplikace nebrání).
+  - Registr visících dotazů (`__Pending`): dokud dotaz na disk visí, nový se nespouští a disk se rovnou hlásí jako neodpovídající. Po pozdním doběhnutí se písmeno uvolní.
+  - `ForgetPending(letters)` se volá při `WM_DEVICECHANGE` ARRIVAL, protože na tom písmenu může být nové médium.
+  - `TryRun(drive, operation, func, out result)` je obecný hlídaný dotaz. Používá se pro mapu (`GetFileGroupsForDrive` včetně `GetTestFiles`).
+  - Do `DriveTrace` se zapisují jen dotazy pomalé (nad 500 ms), neodpovídající, pozdě doběhlé a chybové, plus `WM_DEVICECHANGE`. Sondy z etapy 1 jsou odstraněné; `DriveTrace.Call` zůstává pro budoucí diagnostiku.
+- **`MainForm`:**
+  - `FillDrives(snapshots)`: neodpovídající disk se nabízí jako `H:\    (neodpovídá)`. Je-li jeho typ neznámý, nabízí se i v režimu „jen vyměnitelné“.
+  - Combo nese v `TextDataInfo.Data` objekt `DriveSnapshot`. `SelectedDrive` vrací `snapshot.Drive`, nově je i `SelectedDriveSnapshot`.
+  - `ShowProperties`: snímek mladší než 1 s se nečte znovu. Panel `DriveInfoPanel.ShowProperties(DriveSnapshot)` (bez přístupu na disk) ukáže „Disk neodpovídá“ a zakáže editaci jmenovky. Mapa zůstane prázdná.
+  - Pro neodpovídající disk jsou všechny akce zakázané (`__SelectedDriveUsable`, v `ShowControls` i `_ShowDriveActionsEnabled`).
+  - Start: `_VisualMapInitialize` se volá před `InitContent`. `InitDrives` čte snímky jednou a Combo plní nejvýš dvakrát. Zrušeno třetí `FillDrives` i druhé `ShowProperties` v konstruktoru.
+- **Test** (`test_snapshot.ps1`, bez vadné karty):
+  - start 80 ms, Refresh 14 ms, výběr disku 1–32 ms, akce povolené;
+  - simulované zablokování: návrat za 2 s, druhý dotaz okamžitě odmítnut, po doběhnutí opět funkční, `ForgetPending` funguje;
+  - proces skončil i s visícím vláknem na pozadí.
+- **Zbývá ověřit s vadnou kartou:** start s kartou, vložení karty za běhu a zavření aplikace, když na kartu visí dotaz (vlákno uvízlé v jádře může zánik procesu zdržet).
+
+### Etapa 1 – původní záznam
+- **Příznak:**
+  - a) Je-li vadná karta zasunutá před startem, okno se vůbec neukáže a proces jen visí.
+  - b) Po vložení karty za běhu se objeví „Připojen disk“ a pak aplikace přestane odpovídat.
+- **Příčina:** všechny dotazy na disky běží v GUI vlákně (při startu dokonce v konstruktoru `MainForm`):
+  - `FillDrives`: `IsReady` (volá se ještě před filtrem `DriveType`), `VolumeLabel`, `TotalSize`;
+  - `DriveInfoPanel.ShowProperties`: `VolumeLabel`, `DriveFormat`, velikosti;
+  - `DriveAnalyser.GetFileGroupsForDrive`: velikosti a `DriveTester.GetTestFiles` (výpis adresáře).
+- **Etapa 1:** třída `DriveTrace` (`Application\DriveTrace.cs`) zapisuje do `%LOCALAPPDATA%\DjSoft\SDCardTester\DriveTrace.log`.
+  - Každý řádek se okamžitě připíše a soubor zavře, takže log přežije i zabití procesu.
+  - `DriveTrace.Call(disk, operace, func)` zapíše START a END s hodnotou a ms, případně ERROR.
+  - Při startu se log větší než 2 MB přejmenuje na `.old.log`.
+  - Sondy:
+    - konstruktor, `OnLoad` a `OnShown` `MainForm`;
+    - `InitDrives`, `FillDrives` (každé volání pro každý disk);
+    - `ShowProperties` a `DriveInfoPanel` (prefix „Panel“);
+    - `GetFileGroupsForDrive` (prefix „Mapa“);
+    - `WM_DEVICECHANGE`, `_DrivesChangedRefresh`, výběr v combo, toolbar Refresh.
+- **První výsledek (test 2026-11-30, vadná karta zapojena jako H:):**
+  - `H:\ IsReady START` se nevrátilo ani za 2,5 minuty. Proces byl ukončen.
+  - Okno se nezobrazilo, protože vše visí už v konstruktoru (případ a).
+  - Disky C:–G: odpověděly za 0 ms.
+- **Návrh etapy 2:**
+  - `DriveType` číst před `IsReady`;
+  - dotazy na disk spouštět ve vlákně na pozadí s timeoutem (jako `_SourceIo`) a neodpovídající disk zobrazit jako „(neodpovídá)“;
+  - pamatovat si neodpovídající písmena až do `WM_DEVICECHANGE`;
+  - pro takový disk panel ani mapu nečíst a akce zakázat.
+
 ## Spotřeba paměti FileRescue – OPRAVENO 2026-11-29, ověřeno autorem v aplikaci (snapshot po přechodu na další soubor: SingleBlockInfo −30 634, zbývá jen 508 bloků nového souboru)
 - **Příznak:** paměť procesu za běhu karty stále rostla (z asi 36 MB na 185 MB po celé kartě). Spadla až po spuštění další karty, protože tehdy se zahodila celá stará instance `FileRescue`.
 - **Diagnóza** (VS Diagnostic Tools, snapshoty při 13 % a 41 % karty): 39,7 MB ze 41,5 MB spravované haldy byly `SingleBlockInfo` (asi 100 B na blok). Cesta ke kořeni: `SingleLogInfo` → `SingleFileInfo.CurrentLog`. Každý zpracovaný soubor si držel log se všemi bloky až do konce běhu. Nešlo o neuklizené smetí, GC pracoval správně.
